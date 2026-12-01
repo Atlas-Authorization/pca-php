@@ -34,7 +34,8 @@ final class MldsaDiscoveryTest extends TestCase
     private function good35(): string
     {
         $p = getenv('PCA_GOOD_LIBCRYPTO') ?: getenv('ATLAS_PCA_LIBCRYPTO');
-        if (!is_string($p) || $p === '' || !is_file($p)) {
+        // the CI step points the override at the host's libcrypto, which on ubuntu-24.04 is OpenSSL 3.0 (no ML-DSA)
+        if (!is_string($p) || $p === '' || !is_file($p) || self::isPre35($p)) {
             if (getenv('PCA_REQUIRE_MLDSA') === '1') {
                 $this->fail('PCA_REQUIRE_MLDSA=1 but no OpenSSL >= 3.5 libcrypto (ATLAS_PCA_LIBCRYPTO)');
             }
@@ -144,6 +145,7 @@ final class MldsaDiscoveryTest extends TestCase
             '/opt/homebrew/opt/openssl@3/lib/libcrypto*.dylib', '/opt/homebrew/lib/libcrypto*.dylib',
             '/usr/local/opt/openssl@3/lib/libcrypto*.dylib', '/usr/lib/libcrypto.so.3', '/usr/lib/x86_64-linux-gnu/libcrypto.so.3',
             '/usr/lib/aarch64-linux-gnu/libcrypto.so.3', '/lib/x86_64-linux-gnu/libcrypto.so.3',
+            'C:/Program Files/OpenSSL-Win64/bin/libcrypto-3-x64.dll', 'C:/Program Files/Git/mingw64/bin/libcrypto-3-x64.dll',
         ] as $pat) {
             foreach (glob($pat) ?: [] as $m) {
                 $defaults[] = $m;

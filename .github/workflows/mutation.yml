@@ -8,6 +8,12 @@ name: Mutation
 # ML-DSA library-discovery tests (MldsaDiscoveryTest, InjectionKillTest) assume the libcrypto set of the machines they were
 # written on and fail on the Linux runner images, while the whole suite is green on macOS; a mutant run needs a green baseline.
 #
+# COVERAGE once per environment: the `coverage` jobs (four parts per environment, unioned by `coverage-merge`) run the unmutated oracle ONCE (PCOV per-test coverage + JUnit times; it is
+# also the green baseline every mutant run needs), one job per native-library set, and every shard of that environment mutates
+# against it (Infection --coverage --skip-initial-tests), running only the covering test cases of each mutant. Before, every shard
+# ran the whole suite twice (a plain baseline + Infection's coverage run, ~40 min) and once more per re-run pass. Infection is
+# patched (scripts/infection-patch.py): per-mutant process limit from its measured covering-test time, no mutant time-skipped.
+#
 # TARGETED mode (the default whenever a baseline exists): every shard uploads infection-baseline-<k> (its sources and every
 # mutant with its result) and the next run starts from it. Infection mutates ONLY the target lines: the lines changed since
 # the baseline and the lines of the baseline's survivors (escaped / not covered), selected with --git-diff-lines against a
@@ -27,7 +33,7 @@ on:
         type: boolean
         default: false
   push:
-    branches: ['ci/**']
+    branches: ['ci/**', '!ci/build-**']
 
 permissions:
   contents: read
@@ -43,27 +49,79 @@ env:
   # distro OpenSSL 3.0 (the fallback) + a cached OpenSSL 3.5 (the PQ path) side by side: every PQ / probe test runs, none skips
   PCA_REQUIRE_MLDSA: '1'
   ATLAS_PCA_LIBCRYPTO: /opt/openssl35/lib/libcrypto.so.3
-  SHARDS: '9'
+  SHARDS: '447'
+  BLST_TAG: v0.3.16
+  BLST_COMMIT: e7f90de551e8df682f3cc99067d204d8b90d27ad
+  SEAL_TAG: v4.1.2
+  # each PHPUnit test gets this many seconds (tests/BaseDeadlineExtension.php): a mutant that makes a loop stop advancing fails the test instead of hanging the run
+  PCA_TEST_DEADLINE: '100'
 
 jobs:
-  shard:
-    name: shard ${{ matrix.shard }}/9 (${{ matrix.files }})
+  reuse:
+    name: reuse check
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      skip: ${{ steps.reuse.outputs.skip }}
+      hash: ${{ steps.reuse.outputs.hash }}
+      source: ${{ steps.reuse.outputs.source }}
+    steps:
+      - uses: actions/checkout@v4
+      # input-hash reuse (ci-reuse.mjs): when an earlier run recorded the same input hash, every other job of this run is skipped.
+      # continue-on-error: a failing check can only mean "no reuse"; FORCE_FULL / force_full / [force-full] bypass it.
+      - id: reuse
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE_FULL: ${{ inputs.force_full || inputs.full || vars.FORCE_FULL == '1' || contains(github.event.head_commit.message, '[force-full]') }}
+          GATE_FULL: ${{ inputs.full || (startsWith(github.ref_name, 'ci/') && endsWith(github.ref_name, '-rc') || startsWith(github.ref_name, 'ci/gate-')) || contains(github.event.head_commit.message, '[force-full]') }}
+          PARTIAL: ${{ false }}
+          EXTRA: ''
+        run: node .github/scripts/ci-reuse.mjs check --workflow=mutation --self=.github/workflows/mutation.yml --external=flagship --extra="$EXTRA"
+  # the reference wasmtime host, built once: tests/SandboxWasmHostTest FAILS under CI=true when PCA_WASMTIME_HOST_BIN/SHA256 are
+  # missing, and every shard's unmutated baseline runs the whole suite
+  host:
+    if: ${{ needs.reuse.outputs.skip != 'true' }}
+    needs: reuse
+    name: wasmtime host
     runs-on: ubuntu-24.04
-    timeout-minutes: 340
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Flagship tooling + source layout
+        run: .github/scripts/mutation-layout.sh "$CRATE"
+      - name: pca-wasmtime-host
+        run: |
+          out="$RUNNER_TEMP/host-out"
+          .github/scripts/build-wasmtime-host.sh "$out" "$MONO/packages/pca-sandbox/wasmtime-host" >/dev/null
+          sha256sum "$out/pca-wasmtime-host" | cut -d' ' -f1 > "$out/host.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wasmtime-host
+          path: ${{ runner.temp }}/host-out/
+          retention-days: 2
+          if-no-files-found: error
+  # The unmutated oracle with per-test coverage, once per environment (see the header): one per native-library set, since a native
+  # module's tests run only where its library is built. Same setup steps as the shards, same vendor tree (infection-setup.sh).
+  coverage:
+    if: ${{ needs.reuse.outputs.skip != 'true' }}
+    needs: [reuse, host]
+    name: coverage (${{ matrix.native || 'base' }} ${{ matrix.part }}/4)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { shard: 1, files: 'src/Pca.php' }
-          - { shard: 2, files: 'src/IntentV2.php' }
-          - { shard: 3, files: 'src/IntentWb.php' }
-          - { shard: 4, files: 'src/SafeRegex.php,src/Predicates.php' }
-          - { shard: 5, files: 'src/Json.php,src/PcaMiddleware.php,src/OpensslPq.php,src/LessFfi.php,src/Mldsa.php' }
-          # IntentV2 is split into traits (same class, 3800 lines) so no shard runs for hours (the single-file shard was killed by a runner shutdown)
-          - { shard: 6, files: 'src/IntentV2Schema.php' }
-          - { shard: 7, files: 'src/IntentV2Session.php' }
-          - { shard: 8, files: 'src/IntentV2Acc.php' }
-          - { shard: 9, files: 'src/IntentV2Map.php' }
+        native: ['', pairing, fhe, lwe-ot, fndsa, zk]
+        # the whole suite under PCOV takes 45-55 minutes on one runner (fhe and lwe-ot hit the 60 minute limit): four parallel parts,
+        # each a disjoint set of test files (phpunit-shard.php, which fails unless the parts partition the files); the `coverage-merge` job unions them
+        part: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@v4
       - name: OpenSSL 3.5 (cached)
@@ -75,17 +133,31 @@ jobs:
       - name: Build OpenSSL 3.5
         if: steps.ossl.outputs.cache-hit != 'true'
         run: |
-          curl -fsSL https://github.com/openssl/openssl/releases/download/openssl-3.5.9/openssl-3.5.9.tar.gz | tar xz
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 https://github.com/openssl/openssl/releases/download/openssl-3.5.9/openssl-3.5.9.tar.gz | tar xz
           cd openssl-3.5.9 && ./Configure --prefix=/opt/openssl35 --libdir=lib shared no-tests > /dev/null
           make -j4 > /dev/null && sudo make install_sw > /dev/null
           LD_LIBRARY_PATH=/opt/openssl35/lib /opt/openssl35/bin/openssl version
       - uses: shivammathur/setup-php@v2
         with:
           php-version: '8.3'
-          extensions: sodium, json, mbstring, ffi
+          extensions: sodium, json, mbstring, intl, gd, zip, ffi, openssl, gmp
           ini-values: ffi.enable=true
           coverage: pcov
           tools: composer
+      # pcov.enabled=1 replaces the engine's executor with PCOV's own loop, which sends every opcode through its trace hook even
+      # while nothing is collected: every PHPUnit process of the job ran 2-4x slower (the analyzer grid cases, 46 s / 27 s in the
+      # CI job, passed the 100 s deadline in the baseline). PCOV stays loaded but off; only the runs that collect coverage (each
+      # Infection initial run, --initial-tests-php-options below) turn it on, so the baseline and every mutant run without it.
+      - name: PCOV loaded but off outside coverage runs
+        run: |
+          # setup-php writes pcov.enabled=1 into php.ini itself, which a scan-directory file does not reliably override: turn it off where it is set
+          for f in $(php -r 'echo php_ini_loaded_file(), ",", php_ini_scanned_files();' | tr ',' '\n' | sed 's/^ *//' | grep .); do
+            sudo sed -i -E 's/^[[:space:]]*pcov\.enabled[[:space:]]*=.*/pcov.enabled=0/' "$f"
+          done
+          [ "$(php -r 'echo extension_loaded("pcov") ? (int)ini_get("pcov.enabled") : "missing";')" = 0 ] || { echo "::error::PCOV is not loaded-and-off"; exit 1; }
+          [ "$(php -d pcov.enabled=1 -r 'echo (int)ini_get("pcov.enabled");')" = 1 ] || { echo "::error::-d pcov.enabled=1 does not turn PCOV on"; exit 1; }
+      - name: libyaml (the YAML authoring loader parses with libyaml over ext-ffi)
+        run: sudo apt-get update -q && sudo apt-get install -y -q libyaml-dev
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -93,8 +165,468 @@ jobs:
         env:
           LESS: '1'
         run: .github/scripts/mutation-layout.sh "$CRATE"
+      - name: blst + the GT shim (pairing module; same build as the pairing workflow)
+        if: ${{ matrix.native == 'pairing' }}
+        run: |
+          git clone --quiet --depth 1 --branch "$BLST_TAG" https://github.com/supranational/blst "$RUNNER_TEMP/blst"
+          test "$(git -C "$RUNNER_TEMP/blst" rev-parse HEAD)" = "$BLST_COMMIT"
+          D="$MONO/sdks/php-pca/native"; mkdir -p "$D/build"
+          cc -O2 -fPIC -shared -D__BLST_PORTABLE__ -I"$RUNNER_TEMP/blst/bindings" \
+            -o "$D/build/libblst.so" \
+            "$D/pca_gt.c" "$RUNNER_TEMP/blst/src/server.c" "$RUNNER_TEMP/blst/build/assembly.S"
+          echo "PCA_BLST_LIB=$D/build/libblst.so" >> "$GITHUB_ENV"
+      - name: node-seal reference corpus + libsealc (FHE module; same build as the FHE workflow)
+        if: ${{ matrix.native == 'fhe' }}
+        run: |
+          .github/scripts/fhe-seal-corpus.sh "$RUNNER_TEMP/fhe-seal.json.gz" "$MONO/tools/pca-audit/oracles/fhe-seal.mts"
+          echo "ATLAS_PCA_LIBSEALC=$(.github/scripts/build-libsealc.sh "$SEAL_TAG" "$RUNNER_TEMP/seal")/libsealc.so" >> "$GITHUB_ENV"
+          echo "PCA_FHE_SEAL_CORPUS=$RUNNER_TEMP/fhe-seal.json.gz" >> "$GITHUB_ENV"
+          echo "PCA_FHE_SEAL_REQUIRED=1" >> "$GITHUB_ENV"
+      - name: liblweot (endemic OT module; same build as the lwe-ot workflow)
+        if: ${{ matrix.native == 'lwe-ot' }}
+        run: |
+          echo "ATLAS_PCA_LIBLWEOT=$(.github/scripts/build-liblweot.sh "$RUNNER_TEMP/lweot" "$MONO/packages/pca-mpc-lwe-ot-wasm/crate" | tail -1)/liblweot.so" >> "$GITHUB_ENV"
+          echo "ATLAS_PCA_LIBLWEOT_REQUIRED=1" >> "$GITHUB_ENV"
+      - name: wasmtime host (built once by the host job; the whole suite runs in every shard's baseline)
+        uses: actions/download-artifact@v4
+        with:
+          name: wasmtime-host
+          path: ${{ runner.temp }}/host-out
+      - name: Export the host pin
+        run: |
+          chmod +x "$RUNNER_TEMP/host-out/pca-wasmtime-host"
+          { echo "PCA_WASMTIME_HOST_BIN=$RUNNER_TEMP/host-out/pca-wasmtime-host"; echo "PCA_WASMTIME_HOST_SHA256=$(cat "$RUNNER_TEMP/host-out/host.sha256")"; } >> "$GITHUB_ENV"
+      - name: libpcazk (Groth16 module; same build as the zk workflow)
+        if: ${{ matrix.native == 'zk' }}
+        run: |
+          echo "ATLAS_PCA_LIBPCAZK=$(.github/scripts/build-libpcazk.sh "$RUNNER_TEMP/pcazk" "$MONO/packages/pca-zk/crate" | tail -1)/libpcazk.so" >> "$GITHUB_ENV"
+          echo "ATLAS_PCA_LIBPCAZK_REQUIRED=1" >> "$GITHUB_ENV"
+      - name: libfndsa (FN-DSA module; same build as the FN-DSA workflow)
+        if: ${{ matrix.native == 'fndsa' }}
+        run: |
+          echo "ATLAS_PCA_LIBFNDSA=$(.github/scripts/build-libfndsa.sh "$RUNNER_TEMP/fndsa" "$MONO/packages/pca-fndsa-wasm/crate" | tail -1)/libfndsa.so" >> "$GITHUB_ENV"
+          echo "ATLAS_PCA_LIBFNDSA_REQUIRED=1" >> "$GITHUB_ENV"
+      - name: RSA DPoP oracle corpus (generated, never committed)
+        run: .github/scripts/dpop-rsa-corpus.sh "$MONO/sdks/php-pca/test-data/ref-dpop-rsa.json.gz"
+      - name: Oracle cases that carry private keys (generated, never committed)
+        run: .github/scripts/gen-secret-corpus.sh "$MONO/sdks/php-pca/test-data" oprf:oprf core-frost-swift:frost mpc-ot:mpc-ot attest-eat:attest-eat abe-go:abe frost-dkg:frost-dkg
+      - name: The unmutated oracle under coverage (the green baseline of every shard of this environment)
+        working-directory: ${{ env.MONO }}/sdks/php-pca
+        run: |
+          "$GITHUB_WORKSPACE/.github/scripts/infection-setup.sh"
+          C="$RUNNER_TEMP/coverage"
+          # as Infection's own initial run: PCOV on over src/ only; --debug names the test a crash (segfault) died in
+          php "$GITHUB_WORKSPACE/.github/scripts/phpunit-shard.php" ${{ matrix.part }} 4
+          php -d pcov.enabled=1 -d pcov.directory="$PWD/src" vendor/bin/phpunit --configuration phpunit.shard.xml --debug --coverage-xml "$C/coverage-xml" --log-junit "$C/junit.xml" > "$RUNNER_TEMP/baseline.log" || { echo "failed tests:"; grep -a -E '^Test (Failed|Errored|Skipped|Marked Incomplete|Considered Risky|Triggered (Warning|PHP Warning|Error))' -A3 "$RUNNER_TEMP/baseline.log" | cut -c1-300 | head -120; grep -avE '^Test (Prepared|Passed|Finished|Preparation Started|Preparation Finished|Triggered PHPUnit Deprecation)|^Assertion ' "$RUNNER_TEMP/baseline.log" | cut -c1-300 | tail -60; echo "last test started:"; grep -a -E '^Test Preparation Started' "$RUNNER_TEMP/baseline.log" | tail -1; echo "::error::the PHPUnit oracle fails on the unmutated source"; exit 1; }
+          test -s "$C/coverage-xml/index.xml" && test -s "$C/junit.xml"
+          cp phpunit.shard.xml "$C/phpunit.shard.xml"  # the files this part was given: the merge checks the partition against these
+          du -sh "$C"
+          # the slowest test classes (every mutant they cover pays them): the place to speed up the oracle
+          python3 -I -c "import sys,xml.etree.ElementTree as E; s=[(float(x.get('time',0)),x.get('name')) for x in E.parse(sys.argv[1]).iter('testsuite') if x.get('file')]; print('\n'.join(f'{t:8.1f} s  {n}' for t,n in sorted(s,reverse=True)[:40]))" "$C/junit.xml"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: coverage-${{ matrix.native || 'base' }}-${{ matrix.part }}
+          path: ${{ runner.temp }}/coverage/
+          retention-days: 1
+          if-no-files-found: error
+  # The four parts of one environment's coverage, unioned into the coverage of the unsharded run (per-line covering-test sets are the union
+  # of the parts' because the parts partition the test files; the script fails on a file in two parts or in none).
+  coverage-merge:
+    if: ${{ needs.reuse.outputs.skip != 'true' }}
+    needs: [reuse, coverage]
+    name: coverage merge (${{ matrix.native || 'base' }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        native: ['', pairing, fhe, lwe-ot, fndsa, zk]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: coverage-${{ matrix.native || 'base' }}-*
+          path: ${{ runner.temp }}/parts
+      - name: Union the parts (at the repo root, whose tests/ lists the files each part must have run)
+        run: python3 -I "$GITHUB_WORKSPACE/.github/scripts/phpunit-coverage-merge.py" "$RUNNER_TEMP/coverage" "$RUNNER_TEMP"/parts/coverage-${{ matrix.native || 'base' }}-*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: coverage-${{ matrix.native || 'base' }}
+          path: ${{ runner.temp }}/coverage/
+          retention-days: 1
+          if-no-files-found: error
+  shard:
+    if: ${{ needs.reuse.outputs.skip != 'true' }}
+    needs: [reuse, host, coverage-merge]
+    name: shard ${{ matrix.shard }}/447 (${{ matrix.files }}${{ matrix.slice && format(' {0}', matrix.slice) || '' }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      # at most 60 shards at once, so the other languages' CI is not starved of org runners
+      max-parallel: 12 # fair share: about 24 runners per PCA repo (10 repos, about 180 shared runners); one repo must never starve the rest
+      matrix:
+        include:
+          # the opt-in native modules, each mutated with the same native library its own workflow builds (so their tests run instead
+          # of skipping, and no mutant of these files is left uncovered): pairing (blst + the GT shim), FHE (libsealc + the node-seal
+          # corpus), endemic LWE base OT (liblweot), FN-DSA (libfndsa), Groth16 (libpcazk). `native` selects the library steps and the coverage artifact.
+          - { shard: 1, files: 'src/Aggsig.php,src/Bls12.php', native: pairing }
+          - { shard: 2, files: 'src/Bbs.php,src/BbsCredential.php', native: pairing }
+          - { shard: 3, files: 'src/Abe.php,src/AbePolicy.php,src/Fame.php', native: pairing }
+          - { shard: 4, files: 'src/FheOrigin.php,src/FheSeal.php', native: fhe }
+          - { shard: 5, files: 'src/MpcEndemicOt.php,src/MpcEndemicOtAbort.php,src/MpcLweLattice.php,src/MpcNetOt.php', native: lwe-ot }
+          - { shard: 6, files: 'src/Fndsa.php,src/FndsaNative.php,src/FnDsaBackendMissing.php,src/FnDsaSuite.php', native: fndsa }
+          - { shard: 7, files: 'src/Zk.php,src/ZkNative.php', native: zk }
+          # files whose own code is plain PHP but some of whose mutants only a loaded native library can tell apart
+          - { shard: 8, files: 'src/Agent.php', native: fndsa }
+          # every other file of src/, packed by measured cost: scripts/mutation-plan.py + mutation-cost.json (the plan guard in the
+          # Mutate step fails when one is missing)
+          # BEGIN generated plan (scripts/mutation-plan.py) (matrix 1 of 2)
+          - { shard: 9, files: 'src/A2a.php,src/ActionsEffective.php' }
+          - { shard: 10, files: 'src/Acp.php,src/Taint.php' }
+          - { shard: 11, files: 'src/ActionSchemaDraft.php,src/AttestPuf.php' }
+          - { shard: 12, files: 'src/Actions.php', slice: '1/10' }
+          - { shard: 13, files: 'src/Actions.php', slice: '2/10' }
+          - { shard: 14, files: 'src/Actions.php', slice: '3/10' }
+          - { shard: 15, files: 'src/Actions.php', slice: '4/10' }
+          - { shard: 16, files: 'src/Actions.php', slice: '5/10' }
+          - { shard: 17, files: 'src/Actions.php', slice: '6/10' }
+          - { shard: 18, files: 'src/Actions.php', slice: '7/10' }
+          - { shard: 19, files: 'src/Actions.php', slice: '8/10' }
+          - { shard: 20, files: 'src/Actions.php', slice: '9/10' }
+          - { shard: 21, files: 'src/Actions.php', slice: '10/10' }
+          - { shard: 22, files: 'src/ActionsAuthor.php,src/Evidence.php,src/FrostNet.php' }
+          - { shard: 23, files: 'src/ActionsBuild.php,src/Conformance.php,src/DetMath.php,src/MpcMalOtAbort.php' }
+          - { shard: 24, files: 'src/ActionsBuiltin.php,src/ActionsPack.php,src/Attest/Xml.php,src/GoalPrecedent.php,src/IntentJit.php,src/Mldsa.php,src/MpcNetPartyMain.php,src/PlanLifecycle.php,src/PrivateFile.php,src/SsfManage.php' }
+          - { shard: 25, files: 'src/ActionsBuiltinData.php,src/Ha.php,src/MpcNetFaults.php,src/Optimistic.php' }
+          - { shard: 26, files: 'src/ActionsCompat.php,src/Assurance.php,src/CatalogRisk.php,src/GoalFmt.php,src/IntentExtensions.php,src/MpcCompose.php,src/MpcGf128.php,src/MpcNetAbort.php,src/OpensslEd448.php,src/PolicyTemplates.php,src/Rag.php,src/RevocationStaleness.php,src/SandboxWasmRelay.php' }
+          - { shard: 27, files: 'src/ActionsDerive.php,src/ActionsSelector.php,src/Attest/Factory.php,src/WhatwgUrl.php' }
+          - { shard: 28, files: 'src/ActionsDiff.php,src/GroupDescriptor.php,src/InvariantsArbitraries.php' }
+          - { shard: 29, files: 'src/ActionsEvolve.php,src/ConnectReplay.php,src/PcaTesting.php' }
+          - { shard: 30, files: 'src/ActionsHosted.php', slice: '1/3' }
+          - { shard: 31, files: 'src/ActionsHosted.php', slice: '2/3' }
+          - { shard: 32, files: 'src/ActionsHosted.php', slice: '3/3' }
+          - { shard: 33, files: 'src/ActionsImport.php,src/AttestEatProvenance.php' }
+          - { shard: 34, files: 'src/ActionsImportGraphql.php,src/TxnTokens.php' }
+          - { shard: 35, files: 'src/ActionsImportGrpc.php', slice: '1/5' }
+          - { shard: 36, files: 'src/ActionsImportGrpc.php', slice: '2/5' }
+          - { shard: 37, files: 'src/ActionsImportGrpc.php', slice: '3/5' }
+          - { shard: 38, files: 'src/ActionsImportGrpc.php', slice: '4/5' }
+          - { shard: 39, files: 'src/ActionsImportGrpc.php', slice: '5/5' }
+          - { shard: 40, files: 'src/ActionsImportModel.php,src/AtomicKv.php,src/IntentEffects.php,src/MpcNetCerts.php,src/PcaSchema.php' }
+          - { shard: 41, files: 'src/ActionsImportRulesData.php,src/MissingContext.php,src/ProvenanceGate.php,src/UndoServer.php' }
+          - { shard: 42, files: 'src/ActionsImportSuggest.php,src/Attest/Maa.php' }
+          - { shard: 43, files: 'src/ActionsLint.php,src/IntentAttest.php,src/MpcNetLaunch.php,src/MpcOtChannel.php' }
+          - { shard: 44, files: 'src/ActionsRegistry.php', slice: '1/5' }
+          - { shard: 45, files: 'src/ActionsRegistry.php', slice: '2/5' }
+          - { shard: 46, files: 'src/ActionsRegistry.php', slice: '3/5' }
+          - { shard: 47, files: 'src/ActionsRegistry.php', slice: '4/5' }
+          - { shard: 48, files: 'src/ActionsRegistry.php', slice: '5/5' }
+          - { shard: 49, files: 'src/ActionsRender.php,src/Anthropic/ToolDispatch.php,src/BondLedger.php,src/FrontierSignals.php,src/IntentMetrics.php,src/IntentWitnesses.php,src/KvDoc.php,src/MpcEnc.php,src/MpcPointError.php,src/PolicySim.php,src/WalletPricing.php' }
+          - { shard: 50, files: 'src/ActionsReview.php,src/Mcp.php,src/MpcBeaver.php' }
+          - { shard: 51, files: 'src/ActionsRules.php', slice: '1/2' }
+          - { shard: 52, files: 'src/ActionsRules.php', slice: '2/2' }
+          - { shard: 53, files: 'src/ActionsRulesValidate.php,src/IntentSessionStore.php,src/Operations.php' }
+          - { shard: 54, files: 'src/ActionsSync.php,src/Grants.php,src/ZkCeremony.php' }
+          - { shard: 55, files: 'src/ActionsTemplates.php,src/ActionsUndoEngine.php,src/Fetch.php,src/GoalPrecedentLog.php,src/IntentStatement.php,src/MpcKemOt.php' }
+          - { shard: 56, files: 'src/ActionsTemplatesData.php,src/ConnectVault.php,src/EvidenceCli.php' }
+          - { shard: 57, files: 'src/ActionsTestRunner.php,src/Oidc.php' }
+          - { shard: 58, files: 'src/ActionsTransparency.php,src/FrostDkgTls.php,src/GoalSign.php,src/HttpFoundationGuard.php,src/IntentMap.php,src/Jsx.php,src/Laravel/PcaGuard.php,src/Laravel/PcaServiceProvider.php,src/ModelAdapter.php,src/ModelEnvConfig.php,src/MpcNetCodec.php,src/MpcOfflineCheatingAbort.php,src/MpcParty.php,src/NativeDir.php,src/OpenAi/ToolDispatch.php,src/PcaGrant.php,src/RuntimeClaim.php,src/StoreErrors.php' }
+          - { shard: 59, files: 'src/ActionsYaml.php,src/BondStore.php' }
+          - { shard: 60, files: 'src/ActionsYamlLoad.php,src/MpcNetForensics.php,src/PqSoftware.php,src/Webauthn.php' }
+          - { shard: 61, files: 'src/AdaUrl.php,src/Connectors.php' }
+          - { shard: 62, files: 'src/Adapters.php,src/Siem.php' }
+          - { shard: 63, files: 'src/AgentNative.php', slice: '1/2' }
+          - { shard: 64, files: 'src/AgentNative.php', slice: '2/2' }
+          - { shard: 65, files: 'src/Agentcard.php', slice: '1/3' }
+          - { shard: 66, files: 'src/Agentcard.php', slice: '2/3' }
+          - { shard: 67, files: 'src/Agentcard.php', slice: '3/3' }
+          - { shard: 68, files: 'src/Analyzer.php,src/ChainCompact.php,src/GoalCrc.php,src/IntentRamp.php,src/IntentWorld.php,src/Obligations.php,src/Vc.php' }
+          - { shard: 69, files: 'src/AnalyzerCore.php', slice: '1/9' }
+          - { shard: 70, files: 'src/AnalyzerCore.php', slice: '2/9' }
+          - { shard: 71, files: 'src/AnalyzerCore.php', slice: '3/9' }
+          - { shard: 72, files: 'src/AnalyzerCore.php', slice: '4/9' }
+          - { shard: 73, files: 'src/AnalyzerCore.php', slice: '5/9' }
+          - { shard: 74, files: 'src/AnalyzerCore.php', slice: '6/9' }
+          - { shard: 75, files: 'src/AnalyzerCore.php', slice: '7/9' }
+          - { shard: 76, files: 'src/AnalyzerCore.php', slice: '8/9' }
+          - { shard: 77, files: 'src/AnalyzerCore.php', slice: '9/9' }
+          - { shard: 78, files: 'src/AnalyzerCoverage.php', slice: '1/6' }
+          - { shard: 79, files: 'src/AnalyzerCoverage.php', slice: '2/6' }
+          - { shard: 80, files: 'src/AnalyzerCoverage.php', slice: '3/6' }
+          - { shard: 81, files: 'src/AnalyzerCoverage.php', slice: '4/6' }
+          - { shard: 82, files: 'src/AnalyzerCoverage.php', slice: '5/6' }
+          - { shard: 83, files: 'src/AnalyzerCoverage.php', slice: '6/6' }
+          - { shard: 84, files: 'src/AnalyzerExposure.php', slice: '1/6' }
+          - { shard: 85, files: 'src/AnalyzerExposure.php', slice: '2/6' }
+          - { shard: 86, files: 'src/AnalyzerExposure.php', slice: '3/6' }
+          - { shard: 87, files: 'src/AnalyzerExposure.php', slice: '4/6' }
+          - { shard: 88, files: 'src/AnalyzerExposure.php', slice: '5/6' }
+          - { shard: 89, files: 'src/AnalyzerExposure.php', slice: '6/6' }
+          - { shard: 90, files: 'src/AnalyzerFilter.php', slice: '1/4' }
+          - { shard: 91, files: 'src/AnalyzerFilter.php', slice: '2/4' }
+          - { shard: 92, files: 'src/AnalyzerFilter.php', slice: '3/4' }
+          - { shard: 93, files: 'src/AnalyzerFilter.php', slice: '4/4' }
+          - { shard: 94, files: 'src/AnalyzerJs.php,src/Ed25519Core.php,src/GoalDigests.php,src/GuardedTool.php,src/Receipts.php' }
+          - { shard: 95, files: 'src/AnalyzerNarrowing.php', slice: '1/3' }
+          - { shard: 96, files: 'src/AnalyzerNarrowing.php', slice: '2/3' }
+          - { shard: 97, files: 'src/AnalyzerNarrowing.php', slice: '3/3' }
+          - { shard: 98, files: 'src/AnalyzerResidual.php', slice: '1/4' }
+          - { shard: 99, files: 'src/AnalyzerResidual.php', slice: '2/4' }
+          - { shard: 100, files: 'src/AnalyzerResidual.php', slice: '3/4' }
+          - { shard: 101, files: 'src/AnalyzerResidual.php', slice: '4/4' }
+          - { shard: 102, files: 'src/AnalyzerValidate.php', slice: '1/4' }
+          - { shard: 103, files: 'src/AnalyzerValidate.php', slice: '2/4' }
+          - { shard: 104, files: 'src/AnalyzerValidate.php', slice: '3/4' }
+          - { shard: 105, files: 'src/AnalyzerValidate.php', slice: '4/4' }
+          - { shard: 106, files: 'src/Ap2.php', slice: '1/3' }
+          - { shard: 107, files: 'src/Ap2.php', slice: '2/3' }
+          - { shard: 108, files: 'src/Ap2.php', slice: '3/3' }
+          - { shard: 109, files: 'src/Approval.php,src/MpcSpdzEngine.php,src/Workflow.php' }
+          - { shard: 110, files: 'src/ApprovalChannels.php,src/GoalBench.php' }
+          - { shard: 111, files: 'src/Approvals.php,src/IntentRegion.php,src/ListAuthorized.php,src/PqThreshold.php,src/PqThresholdExperimental.php,src/Shadow.php' }
+          - { shard: 112, files: 'src/ArgProvenance.php,src/FrostDkg.php' }
+          - { shard: 113, files: 'src/Attest/Amd.php,src/CaveatLang.php' }
+          - { shard: 114, files: 'src/Attest/Cert.php,src/Authorize.php,src/MpcKemBaseOtAbort.php' }
+          - { shard: 115, files: 'src/Attest/Common.php,src/ExclusiveListener.php,src/LlPhant/PcaToolProxy.php' }
+          - { shard: 116, files: 'src/Attest/Der.php', slice: '1/2' }
+          - { shard: 117, files: 'src/Attest/Der.php', slice: '2/2' }
+          - { shard: 118, files: 'src/Attest/Gcp.php,src/InvariantsProps.php' }
+          - { shard: 119, files: 'src/Attest/HardwareVerifier.php,src/Ledger.php,src/MpcSpdzRunner.php' }
+          - { shard: 120, files: 'src/Attest/Intel.php', slice: '1/6' }
+          - { shard: 121, files: 'src/Attest/Intel.php', slice: '2/6' }
+          - { shard: 122, files: 'src/Attest/Intel.php', slice: '3/6' }
+          - { shard: 123, files: 'src/Attest/Intel.php', slice: '4/6' }
+          - { shard: 124, files: 'src/Attest/Intel.php', slice: '5/6' }
+          - { shard: 125, files: 'src/Attest/Intel.php', slice: '6/6' }
+          - { shard: 126, files: 'src/Attest/JsJson.php,src/SsfStream.php' }
+          - { shard: 127, files: 'src/Attest/Nvidia.php', slice: '1/2' }
+          - { shard: 128, files: 'src/Attest/Nvidia.php', slice: '2/2' }
+          - { shard: 129, files: 'src/Attest/Ocsp.php,src/Attest/PolicyLists.php,src/SafetyCertificate.php' }
+          - { shard: 130, files: 'src/Attest/SevSnp.php,src/MpcMlKem768.php,src/MpcRunner.php' }
+          - { shard: 131, files: 'src/AttestAllowlist.php,src/Revoke.php' }
+          - { shard: 132, files: 'src/AttestAllowlistAnchor.php,src/Executor.php,src/Harness.php,src/MpcNetPa.php' }
+          - { shard: 133, files: 'src/AttestCosign.php,src/ObjectiveRisk.php' }
+          - { shard: 134, files: 'src/AttestEat.php,src/IntentPolicy.php,src/Jose.php' }
+          - { shard: 135, files: 'src/AttestMaaKeys.php', slice: '1/4' }
+          - { shard: 136, files: 'src/AttestMaaKeys.php', slice: '2/4' }
+          - { shard: 137, files: 'src/AttestMaaKeys.php', slice: '3/4' }
+          - { shard: 138, files: 'src/AttestMaaKeys.php', slice: '4/4' }
+          - { shard: 139, files: 'src/AttestMaaPins.php,src/Pq.php' }
+          - { shard: 140, files: 'src/AttestMaaPinsData.php,src/Decision.php,src/GoalBinding.php,src/IntentObservation.php,src/IntentSlots.php,src/Kem.php,src/MpcOtRandom.php,src/MpcShake256.php,src/Protect.php,src/Reputation.php,src/Session.php' }
+          - { shard: 141, files: 'src/AttestNvidia.php,src/Execution.php,src/FreshAt.php,src/FrostNonceStore.php,src/IntentSchema.php,src/MpcHybridOt.php,src/UndoStore.php' }
+          - { shard: 142, files: 'src/AttestVendors.php,src/Events.php,src/FrostHttp.php,src/HybridThreshold.php,src/K4.php' }
+          - { shard: 143, files: 'src/Attestation.php,src/Oprf.php' }
+          - { shard: 144, files: 'src/Authzen.php,src/GoalDrift.php' }
+          - { shard: 145, files: 'src/Beacons.php,src/GoalLegacy.php,src/Invariants.php,src/MpcMacCheckAbort.php' }
+          - { shard: 146, files: 'src/Blueprint.php,src/Dlp.php,src/ReadSide.php,src/WalletChannel.php' }
+          - { shard: 147, files: 'src/BondSettlement.php', slice: '1/4' }
+          - { shard: 148, files: 'src/BondSettlement.php', slice: '2/4' }
+          - { shard: 149, files: 'src/BondSettlement.php', slice: '3/4' }
+          - { shard: 150, files: 'src/BondSettlement.php', slice: '4/4' }
+          - { shard: 151, files: 'src/BreakGlass.php,src/GoalJs.php' }
+          - { shard: 152, files: 'src/BudgetForecast.php,src/GoalRoundtrip.php,src/MpcFieldRng.php,src/PolicyClasses.php,src/ReadVault.php,src/WalletDelivery.php' }
+          - { shard: 153, files: 'src/BudgetLedger.php,src/Js.php' }
+          - { shard: 154, files: 'src/BudgetTree.php,src/GoalRefsem.php,src/K3.php' }
+          - { shard: 155, files: 'src/Catalog.php,src/FrostPq.php,src/GoalOntologies.php,src/Lease.php' }
+          - { shard: 156, files: 'src/Ciba.php', slice: '1/2' }
+          - { shard: 157, files: 'src/Ciba.php', slice: '2/2' }
+          - { shard: 158, files: 'src/Compliance.php,src/Decide.php,src/IntentHistory.php,src/MpcNetGadget.php,src/PolicyDebug.php' }
+          - { shard: 159, files: 'src/Connect.php,src/IntentClopper.php' }
+          - { shard: 160, files: 'src/ConnectorsProviders.php,src/MpcThermometer.php,src/Sandbox.php' }
+          - { shard: 161, files: 'src/Console.php,src/IntentMapKit.php' }
+          - { shard: 162, files: 'src/Contracts.php', slice: '1/2' }
+          - { shard: 163, files: 'src/Contracts.php', slice: '2/2' }
+          - { shard: 164, files: 'src/ControlEvals.php', slice: '1/3' }
+          - { shard: 165, files: 'src/ControlEvals.php', slice: '2/3' }
+          - { shard: 166, files: 'src/ControlEvals.php', slice: '3/3' }
+          - { shard: 167, files: 'src/ControlEvalsExample.php,src/CoreSmall.php,src/GoalDisambiguate.php,src/IntentProvenance.php' }
+          - { shard: 168, files: 'src/Dataflow.php', slice: '1/3' }
+          - { shard: 169, files: 'src/Dataflow.php', slice: '2/3' }
+          - { shard: 170, files: 'src/Dataflow.php', slice: '3/3' }
+          - { shard: 171, files: 'src/Doctor.php', slice: '1/2' }
+          - { shard: 172, files: 'src/Doctor.php', slice: '2/2' }
+          - { shard: 173, files: 'src/Dpop.php,src/FrostDkgChannel.php' }
+          - { shard: 174, files: 'src/Entropy.php', slice: '1/2' }
+          - { shard: 175, files: 'src/Entropy.php', slice: '2/2' }
+          - { shard: 176, files: 'src/Erc7715.php,src/LedgerStore.php,src/MpcOt.php,src/Progress.php,src/StepUp.php' }
+          - { shard: 177, files: 'src/Escalation.php,src/IntentOmega.php' }
+          - { shard: 178, files: 'src/EvidenceVerify.php', slice: '1/3' }
+          - { shard: 179, files: 'src/EvidenceVerify.php', slice: '2/3' }
+          - { shard: 180, files: 'src/EvidenceVerify.php', slice: '3/3' }
+          - { shard: 181, files: 'src/Explain.php', slice: '1/2' }
+          - { shard: 182, files: 'src/Explain.php', slice: '2/2' }
+          - { shard: 183, files: 'src/Facade.php,src/ForbidCertificate.php,src/Frost.php' }
+          - { shard: 184, files: 'src/FalconBackend.php,src/GoalIrError.php,src/GoalOntologiesData.php,src/IntentRevocation.php,src/ModelHttpResponse.php,src/MpcNetClock.php,src/MpcOfflineProvider.php,src/PcaCall.php,src/Refusals.php,src/SandboxHandles.php' }
+          - { shard: 185, files: 'src/FheRisk.php', slice: '1/2' }
+          - { shard: 186, files: 'src/FheRisk.php', slice: '2/2' }
+          - { shard: 187, files: 'src/FrostService.php,src/GoalExamples.php' }
+          - { shard: 188, files: 'src/Gateway.php,src/InvariantsRng.php' }
+          - { shard: 189, files: 'src/Gnap.php', slice: '1/2' }
+          - { shard: 190, files: 'src/Gnap.php', slice: '2/2' }
+          - { shard: 191, files: 'src/GoalCard.php,src/ObjectiveBinding.php,src/PqQuorum.php' }
+          - { shard: 192, files: 'src/GoalCodec.php,src/IntentMisc.php' }
+          - { shard: 193, files: 'src/GoalCompiler.php,src/SemanticThreshold.php' }
+          - { shard: 194, files: 'src/GoalDriftMonitor.php,src/GoalOntology.php' }
+          - { shard: 195, files: 'src/GoalInterpret.php', slice: '1/2' }
+          - { shard: 196, files: 'src/GoalInterpret.php', slice: '2/2' }
+          - { shard: 197, files: 'src/GoalKernel.php', slice: '1/3' }
+          - { shard: 198, files: 'src/GoalKernel.php', slice: '2/3' }
+          - { shard: 199, files: 'src/GoalKernel.php', slice: '3/3' }
+          - { shard: 200, files: 'src/GoalNormalize.php,src/PolicyBridgeCel.php' }
+          - { shard: 201, files: 'src/GoalNversion.php,src/Notary.php' }
+          - { shard: 202, files: 'src/GoalReview.php,src/Scim.php' }
+          - { shard: 203, files: 'src/GoalSelectors.php', slice: '1/2' }
+          - { shard: 204, files: 'src/GoalSelectors.php', slice: '2/2' }
+          - { shard: 205, files: 'src/GrantService.php,src/StateStore.php' }
+          - { shard: 206, files: 'src/Idjag.php', slice: '1/2' }
+          - { shard: 207, files: 'src/Idjag.php', slice: '2/2' }
+          - { shard: 208, files: 'src/Immune.php,src/OpenAiAgents.php' }
+          - { shard: 209, files: 'src/IntentClassifier.php,src/PcaMiddleware.php' }
+          - { shard: 210, files: 'src/IntentCompilers.php', slice: '1/3' }
+          - { shard: 211, files: 'src/IntentCompilers.php', slice: '2/3' }
+          - { shard: 212, files: 'src/IntentCompilers.php', slice: '3/3' }
+          - { shard: 213, files: 'src/IntentFrames.php,src/IntentMapCommit.php,src/SandboxEgress.php' }
+          - { shard: 214, files: 'src/IntentLayersWallet.php', slice: '1/3' }
+          - { shard: 215, files: 'src/IntentLayersWallet.php', slice: '2/3' }
+          - { shard: 216, files: 'src/IntentLayersWallet.php', slice: '3/3' }
+          - { shard: 217, files: 'src/IntentLearner.php', slice: '1/16' }
+          - { shard: 218, files: 'src/IntentLearner.php', slice: '2/16' }
+          - { shard: 219, files: 'src/IntentLearner.php', slice: '3/16' }
+          - { shard: 220, files: 'src/IntentLearner.php', slice: '4/16' }
+          - { shard: 221, files: 'src/IntentLearner.php', slice: '5/16' }
+          - { shard: 222, files: 'src/IntentLearner.php', slice: '6/16' }
+          - { shard: 223, files: 'src/IntentLearner.php', slice: '7/16' }
+          - { shard: 224, files: 'src/IntentLearner.php', slice: '8/16' }
+          - { shard: 225, files: 'src/IntentLearner.php', slice: '9/16' }
+          - { shard: 226, files: 'src/IntentLearner.php', slice: '10/16' }
+          - { shard: 227, files: 'src/IntentLearner.php', slice: '11/16' }
+          - { shard: 228, files: 'src/IntentLearner.php', slice: '12/16' }
+          - { shard: 229, files: 'src/IntentLearner.php', slice: '13/16' }
+          - { shard: 230, files: 'src/IntentLearner.php', slice: '14/16' }
+          - { shard: 231, files: 'src/IntentLearner.php', slice: '15/16' }
+          - { shard: 232, files: 'src/IntentLearner.php', slice: '16/16' }
+          - { shard: 233, files: 'src/IntentMulti.php,src/K3Sig.php' }
+          - { shard: 234, files: 'src/IntentMultiAgg.php,src/MeshWitness.php,src/PolicyLink.php,src/Webbotauth.php' }
+          - { shard: 235, files: 'src/IntentProfile.php,src/VerifyVerdict.php' }
+          - { shard: 236, files: 'src/IntentRefine.php', slice: '1/2' }
+          - { shard: 237, files: 'src/IntentRefine.php', slice: '2/2' }
+          - { shard: 238, files: 'src/IntentRender.php,src/MpcNetWire.php' }
+          - { shard: 239, files: 'src/IntentRuntime.php', slice: '1/2' }
+          - { shard: 240, files: 'src/IntentRuntime.php', slice: '2/2' }
+          - { shard: 241, files: 'src/IntentTrajectory.php', slice: '1/2' }
+          - { shard: 242, files: 'src/IntentTrajectory.php', slice: '2/2' }
+          - { shard: 243, files: 'src/IntentUx.php,src/Oauth.php,src/YamlSeq.php' }
+          - { shard: 244, files: 'src/IntentV2.php,src/NlApproval.php,src/Ratchet.php' }
+          - { shard: 245, files: 'src/IntentV2Acc.php', slice: '1/2' }
+          - { shard: 246, files: 'src/IntentV2Acc.php', slice: '2/2' }
+          - { shard: 247, files: 'src/IntentV2Map.php', slice: '1/2' }
+          - { shard: 248, files: 'src/IntentV2Map.php', slice: '2/2' }
+          - { shard: 249, files: 'src/IntentV2Schema.php', slice: '1/2' }
+          - { shard: 250, files: 'src/IntentV2Schema.php', slice: '2/2' }
+          - { shard: 251, files: 'src/IntentV2Session.php', slice: '1/2' }
+          - { shard: 252, files: 'src/IntentV2Session.php', slice: '2/2' }
+          - { shard: 253, files: 'src/IntentWb.php', slice: '1/2' }
+          - { shard: 254, files: 'src/IntentWb.php', slice: '2/2' }
+          - { shard: 255, files: 'src/JsRe.php', slice: '1/2' }
+          - { shard: 256, files: 'src/JsRe.php', slice: '2/2' }
+          # END generated plan
+    steps:
+      - uses: actions/checkout@v4
+      - name: OpenSSL 3.5 (cached)
+        id: ossl
+        uses: actions/cache@v4
+        with:
+          path: /opt/openssl35
+          key: openssl-3.5.9-ubuntu-24.04
+      - name: Build OpenSSL 3.5
+        if: steps.ossl.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 https://github.com/openssl/openssl/releases/download/openssl-3.5.9/openssl-3.5.9.tar.gz | tar xz
+          cd openssl-3.5.9 && ./Configure --prefix=/opt/openssl35 --libdir=lib shared no-tests > /dev/null
+          make -j4 > /dev/null && sudo make install_sw > /dev/null
+          LD_LIBRARY_PATH=/opt/openssl35/lib /opt/openssl35/bin/openssl version
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.3'
+          extensions: sodium, json, mbstring, intl, gd, zip, ffi, openssl, gmp
+          ini-values: ffi.enable=true
+          coverage: pcov
+          tools: composer
+      # pcov.enabled=1 replaces the engine's executor with PCOV's own loop, which sends every opcode through its trace hook even
+      # while nothing is collected: every PHPUnit process of the job ran 2-4x slower (the analyzer grid cases, 46 s / 27 s in the
+      # CI job, passed the 100 s deadline in the baseline). PCOV stays loaded but off; only the runs that collect coverage (each
+      # Infection initial run, --initial-tests-php-options below) turn it on, so the baseline and every mutant run without it.
+      - name: PCOV loaded but off outside coverage runs
+        run: |
+          # setup-php writes pcov.enabled=1 into php.ini itself, which a scan-directory file does not reliably override: turn it off where it is set
+          for f in $(php -r 'echo php_ini_loaded_file(), ",", php_ini_scanned_files();' | tr ',' '\n' | sed 's/^ *//' | grep .); do
+            sudo sed -i -E 's/^[[:space:]]*pcov\.enabled[[:space:]]*=.*/pcov.enabled=0/' "$f"
+          done
+          [ "$(php -r 'echo extension_loaded("pcov") ? (int)ini_get("pcov.enabled") : "missing";')" = 0 ] || { echo "::error::PCOV is not loaded-and-off"; exit 1; }
+          [ "$(php -d pcov.enabled=1 -r 'echo (int)ini_get("pcov.enabled");')" = 1 ] || { echo "::error::-d pcov.enabled=1 does not turn PCOV on"; exit 1; }
+      - name: libyaml (the YAML authoring loader parses with libyaml over ext-ffi)
+        run: sudo apt-get update -q && sudo apt-get install -y -q libyaml-dev
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Flagship tooling + source layout (+ libatlas_less -> ATLAS_PCA_LIBLESS, so the LESS branches are tested)
+        env:
+          LESS: '1'
+        run: .github/scripts/mutation-layout.sh "$CRATE"
+      - name: blst + the GT shim (pairing module; same build as the pairing workflow)
+        if: ${{ matrix.native == 'pairing' }}
+        run: |
+          git clone --quiet --depth 1 --branch "$BLST_TAG" https://github.com/supranational/blst "$RUNNER_TEMP/blst"
+          test "$(git -C "$RUNNER_TEMP/blst" rev-parse HEAD)" = "$BLST_COMMIT"
+          D="$MONO/sdks/php-pca/native"; mkdir -p "$D/build"
+          cc -O2 -fPIC -shared -D__BLST_PORTABLE__ -I"$RUNNER_TEMP/blst/bindings" \
+            -o "$D/build/libblst.so" \
+            "$D/pca_gt.c" "$RUNNER_TEMP/blst/src/server.c" "$RUNNER_TEMP/blst/build/assembly.S"
+          echo "PCA_BLST_LIB=$D/build/libblst.so" >> "$GITHUB_ENV"
+      - name: node-seal reference corpus + libsealc (FHE module; same build as the FHE workflow)
+        if: ${{ matrix.native == 'fhe' }}
+        run: |
+          .github/scripts/fhe-seal-corpus.sh "$RUNNER_TEMP/fhe-seal.json.gz" "$MONO/tools/pca-audit/oracles/fhe-seal.mts"
+          echo "ATLAS_PCA_LIBSEALC=$(.github/scripts/build-libsealc.sh "$SEAL_TAG" "$RUNNER_TEMP/seal")/libsealc.so" >> "$GITHUB_ENV"
+          echo "PCA_FHE_SEAL_CORPUS=$RUNNER_TEMP/fhe-seal.json.gz" >> "$GITHUB_ENV"
+          echo "PCA_FHE_SEAL_REQUIRED=1" >> "$GITHUB_ENV"
+      - name: liblweot (endemic OT module; same build as the lwe-ot workflow)
+        if: ${{ matrix.native == 'lwe-ot' }}
+        run: |
+          echo "ATLAS_PCA_LIBLWEOT=$(.github/scripts/build-liblweot.sh "$RUNNER_TEMP/lweot" "$MONO/packages/pca-mpc-lwe-ot-wasm/crate" | tail -1)/liblweot.so" >> "$GITHUB_ENV"
+          echo "ATLAS_PCA_LIBLWEOT_REQUIRED=1" >> "$GITHUB_ENV"
+      - name: wasmtime host (built once by the host job; the whole suite runs in every shard's baseline)
+        uses: actions/download-artifact@v4
+        with:
+          name: wasmtime-host
+          path: ${{ runner.temp }}/host-out
+      - name: Export the host pin
+        run: |
+          chmod +x "$RUNNER_TEMP/host-out/pca-wasmtime-host"
+          { echo "PCA_WASMTIME_HOST_BIN=$RUNNER_TEMP/host-out/pca-wasmtime-host"; echo "PCA_WASMTIME_HOST_SHA256=$(cat "$RUNNER_TEMP/host-out/host.sha256")"; } >> "$GITHUB_ENV"
+      - name: libpcazk (Groth16 module; same build as the zk workflow)
+        if: ${{ matrix.native == 'zk' }}
+        run: |
+          echo "ATLAS_PCA_LIBPCAZK=$(.github/scripts/build-libpcazk.sh "$RUNNER_TEMP/pcazk" "$MONO/packages/pca-zk/crate" | tail -1)/libpcazk.so" >> "$GITHUB_ENV"
+          echo "ATLAS_PCA_LIBPCAZK_REQUIRED=1" >> "$GITHUB_ENV"
+      - name: libfndsa (FN-DSA module; same build as the FN-DSA workflow)
+        if: ${{ matrix.native == 'fndsa' }}
+        run: |
+          echo "ATLAS_PCA_LIBFNDSA=$(.github/scripts/build-libfndsa.sh "$RUNNER_TEMP/fndsa" "$MONO/packages/pca-fndsa-wasm/crate" | tail -1)/libfndsa.so" >> "$GITHUB_ENV"
+          echo "ATLAS_PCA_LIBFNDSA_REQUIRED=1" >> "$GITHUB_ENV"
+      - name: RSA DPoP oracle corpus (generated, never committed)
+        run: .github/scripts/dpop-rsa-corpus.sh "$MONO/sdks/php-pca/test-data/ref-dpop-rsa.json.gz"
+      - name: Oracle cases that carry private keys (generated, never committed)
+        run: .github/scripts/gen-secret-corpus.sh "$MONO/sdks/php-pca/test-data" oprf:oprf core-frost-swift:frost mpc-ot:mpc-ot attest-eat:attest-eat abe-go:abe frost-dkg:frost-dkg
+      - name: Coverage of this environment (from the coverage job - the unmutated oracle, green, per-test coverage + JUnit times)
+        uses: actions/download-artifact@v4
+        with:
+          name: coverage-${{ matrix.native || 'base' }}
+          path: ${{ runner.temp }}/coverage
       - name: Baseline (targeted mode)
-        if: ${{ !inputs.full }}
+        # a sliced shard always mutates its whole slice (its baseline holds only the slice)
+        if: ${{ !(inputs.full || (startsWith(github.ref_name, 'ci/') && endsWith(github.ref_name, '-rc') || startsWith(github.ref_name, 'ci/gate-')) || contains(github.event.head_commit.message, '[force-full]')) && !matrix.slice }}
         env:
           GH_TOKEN: ${{ github.token }}
           BASELINE: ${{ inputs.baseline_run }}
@@ -114,20 +646,56 @@ jobs:
             fi
           done
           echo "::notice::shard $SHARD: no baseline found, full run (seeds the baseline for the next run)"
+      - name: Per-test limits
+        working-directory: ${{ env.MONO }}/sdks/php-pca
+        run: |
+          # a test of a mutant run gets 2x its own time in the unmutated coverage run (at least 30 s), and 4x (at least 60 s) in the second
+          # pass of a mutant that overran: tests/bootstrap.php reads these files (PCA_TEST_LIMITS), so a hang costs the limit of the
+          # test it hangs in and not the sum of every covering test. A test without a time takes PCA_TEST_DEADLINE and is listed.
+          P="$GITHUB_WORKSPACE/.github/scripts/infection-pertest.py"
+          python3 "$P" selftest
+          python3 "$GITHUB_WORKSPACE/.github/scripts/infection-retime.py" selftest
+          python3 "$P" limits --junit "$RUNNER_TEMP/coverage/junit.xml" --out "$RUNNER_TEMP/pertest-limits-1.json" --mult 2 --floor 30
+          python3 "$P" limits --junit "$RUNNER_TEMP/coverage/junit.xml" --out "$RUNNER_TEMP/pertest-limits-2.json" --mult 4 --floor 60
       - name: Mutate
         working-directory: ${{ env.MONO }}/sdks/php-pca
         env:
+          PCA_TEST_LIMITS: ${{ runner.temp }}/pertest-limits-1.json
+          PCA_TEST_LIMITS_LOG: ${{ runner.temp }}/pertest-nobaseline.log
           FILES: ${{ matrix.files }}
+          SLICE: ${{ matrix.slice }}
+          FULL: ${{ (inputs.full || (startsWith(github.ref_name, 'ci/') && endsWith(github.ref_name, '-rc') || startsWith(github.ref_name, 'ci/gate-')) || contains(github.event.head_commit.message, '[force-full]')) }}
         run: |
-          # every file of src/ belongs to exactly one shard
-          diff <(ls src/*.php | sort) <(tr ',' '\n' <<<"src/Pca.php,src/IntentV2.php,src/IntentV2Schema.php,src/IntentV2Session.php,src/IntentV2Acc.php,src/IntentV2Map.php,src/IntentWb.php,src/SafeRegex.php,src/Predicates.php,src/Json.php,src/PcaMiddleware.php,src/OpensslPq.php,src/LessFfi.php,src/Mldsa.php" | sort)
-          composer install --no-interaction --no-progress -q
-          # Infection is not a dev dependency of the package: added to this CI copy only
-          composer config --no-interaction allow-plugins.infection/extension-installer true
-          composer require --dev --no-interaction --no-progress -q -W "infection/infection:^0.29"
-          vendor/bin/phpunit > "$RUNNER_TEMP/baseline.log" || { tail -60 "$RUNNER_TEMP/baseline.log"; echo "::error::the PHPUnit oracle fails on the unmutated source"; exit 1; }
+          # a full run (and a sliced shard) carries NOTHING from any baseline: no baseline is loaded, and none may be set here
+          if [ "$FULL" = true ] && [ -n "${INFECTION_BASELINE:-}" ]; then echo "::error::full run with a baseline set"; exit 1; fi
+          # every file of src/, subdirectories included, belongs to a shard of the matrix above and nothing else is listed
+          diff <(find src -name '*.php' | sort) <(grep -E '^ +- \{ shard:' "$GITHUB_WORKSPACE/.github/workflows/mutation.yml" | cut -d"'" -f2 | tr ',' '\n' | sort -u)
+          # the same vendor tree as the coverage job (Infection + its patches); no baseline run here: the coverage job ran the
+          # unmutated oracle green in this same environment, and Infection mutates against that run (--skip-initial-tests)
+          "$GITHUB_WORKSPACE/.github/scripts/infection-setup.sh"
+          # 4 runner vCPUs, 4 mutant processes; each runs only its covering test cases (--only-covering-test-cases)
+          INF=(vendor/bin/infection --coverage="$RUNNER_TEMP/coverage" --skip-initial-tests --only-covering-test-cases --threads=4 --no-progress --min-msi=0 --min-covered-msi=0)
+          # a mutant that lets a forked child escape (StoreConformance race) must hit a process cap, not take the runner down
+          # (shard 13 lost its runner twice at ~60 min): at most 1000 more processes for this user under Infection
+          ulimit -u $(( $(ps -u "$(id -u)" --no-headers | wc -l) + 1000 ))
+          # --no-progress keeps the log small, and Infection prints nothing until it ends: a heartbeat every 5 min shows how far a shard
+          # cut at its limit got (the per-mutant PHPUnit configs and mutated files Infection leaves in its temp dir, the PHPUnit
+          # processes running, the temp dir size). Print only; it changes nothing Infection does.
+          ( while sleep 300; do d="${TMPDIR:-/tmp}/infection"; echo "progress $(date -u +%H:%M): $(find "$d" -name 'phpunitConfiguration*' 2>/dev/null | wc -l) mutant PHPUnit configs, $(find "$d" -name 'mutant*' 2>/dev/null | wc -l) mutant files, $(ps -eo args | grep -c '[v]endor/bin/phpunit') PHPUnit running, $(du -sk "$d" 2>/dev/null | cut -f1) KiB in the temp dir"; done ) & HB=$!; trap 'kill $HB 2>/dev/null || true' EXIT
+          if [ -n "${SLICE:-}" ]; then
+            # mutate only the lines of slice k/n of the one file: a throwaway git base in which exactly those lines differ
+            # (a trailing comment), then --git-diff-lines; cuts fall on method-closing lines ("    }"), so no node spans two slices
+            mkdir -p "$RUNNER_TEMP/git-base"
+            python3 "$GITHUB_WORKSPACE/.github/scripts/infection-slice.py" "$FILES" "$SLICE" "$RUNNER_TEMP/git-base"
+            cp -R src "$RUNNER_TEMP/src-current"
+            cp -R "$RUNNER_TEMP"/git-base/. src/
+            git init -q . && git add src && git -c user.name=ci -c user.email=ci@localhost commit -qm "slice base"
+            cp -R "$RUNNER_TEMP"/src-current/. src/
+            set -o pipefail; "${INF[@]}" --git-diff-lines --git-diff-base=HEAD 2>&1 | tee "$RUNNER_TEMP/infection.out" | tail -25 || { grep -aE "Exception|Error:|deadline|memory|Fatal" "$RUNNER_TEMP/infection.out" | head -20; exit 1; }
+            exit 0
+          fi
           if [ -z "${INFECTION_BASELINE:-}" ]; then
-            vendor/bin/infection --threads=3 --no-progress --min-msi=0 --min-covered-msi=0 --filter="$FILES" | tail -25
+            set -o pipefail; "${INF[@]}" --filter="$FILES" 2>&1 | tee "$RUNNER_TEMP/infection.out" | tail -25 || { grep -aE "Exception|Error:|deadline|memory|Fatal" "$RUNNER_TEMP/infection.out" | head -20; exit 1; }
             exit 0
           fi
           T="$GITHUB_WORKSPACE/.github/scripts/infection-targeted.py"
@@ -137,19 +705,82 @@ jobs:
           [ "$n" -gt 0 ] || exit 0
           # a throwaway git base in which exactly the target lines differ: --git-diff-lines then mutates only those
           cp -R src "$RUNNER_TEMP/src-current"
-          cp "$RUNNER_TEMP"/git-base/*.php src/
+          cp -R "$RUNNER_TEMP"/git-base/. src/
           git init -q . && git add src && git -c user.name=ci -c user.email=ci@localhost commit -qm "infection base"
-          cp "$RUNNER_TEMP"/src-current/*.php src/
+          cp -R "$RUNNER_TEMP"/src-current/. src/
           git diff --stat HEAD -- src
-          vendor/bin/infection --threads=3 --no-progress --min-msi=0 --min-covered-msi=0 --git-diff-lines --git-diff-base=HEAD | tail -25
-      - name: Report
+          set -o pipefail; "${INF[@]}" --git-diff-lines --git-diff-base=HEAD 2>&1 | tee "$RUNNER_TEMP/infection.out" | tail -25 || { grep -aE "Exception|Error:|deadline|memory|Fatal" "$RUNNER_TEMP/infection.out" | head -20; exit 1; }
+      - name: Re-run timed-out mutants at twice the timeout
+        working-directory: ${{ env.MONO }}/sdks/php-pca
+        env:
+          PCA_TEST_LIMITS: ${{ runner.temp }}/pertest-limits-2.json
+          PCA_TEST_LIMITS_LOG: ${{ runner.temp }}/pertest-nobaseline.log
         run: |
+          # a timeout is not a kill: each timed-out mutant (a process timeout, or a test over its own limit) runs once more at twice the
+          # limit (4x per test), and only a second timeout counts
+          # (then the run-error gate needs a proof that the mutant itself never finishes)
+          [ -f infection-out/log.json ] || exit 0
+          R="$GITHUB_WORKSPACE/.github/scripts/infection-retime.py"
+          n="$(python3 "$R" plan --log infection-out/log.json --src src --base-dir "$RUNNER_TEMP/retime-base" --config infection.json5)"
+          echo "retime: $n line(s) with a timed-out mutant"
+          [ -s "$RUNNER_TEMP/pertest-nobaseline.log" ] && { echo "tests without a baseline (default limit):"; sort -u "$RUNNER_TEMP/pertest-nobaseline.log" | head -20; }
+          [ "$n" -gt 0 ] || exit 0
+          ulimit -u $(( $(ps -u "$(id -u)" --no-headers | wc -l) + 1000 ))
+          rm -rf "$RUNNER_TEMP/retime-current" && cp -R src "$RUNNER_TEMP/retime-current"
+          cp -R "$RUNNER_TEMP"/retime-base/. src/
+          git init -q . && git add src && git -c user.name=ci -c user.email=ci@localhost commit -qm "retime base"
+          cp -R "$RUNNER_TEMP"/retime-current/. src/
+          set -o pipefail; vendor/bin/infection --coverage="$RUNNER_TEMP/coverage" --skip-initial-tests --only-covering-test-cases --configuration=infection.retime.json5 --threads=4 --no-progress --min-msi=0 --min-covered-msi=0 \
+            --git-diff-lines --git-diff-base=HEAD 2>&1 | tee "$RUNNER_TEMP/infection.out" | tail -25 || { grep -aE "Exception|Error:|deadline|memory|Fatal" "$RUNNER_TEMP/infection.out" | head -20; exit 1; }
+          python3 "$R" merge --log infection-out/log.json --retime infection-out/retime-log.json
+      - name: Re-run every errored or timed-out mutant alone
+        working-directory: ${{ env.MONO }}/sdks/php-pca
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          # A dead PHPUnit process (memory fatal, killed) or a timeout is not a kill. Each such mutant gets ONE solo pass: one thread
+          # (one mutant, one PHPUnit process), memory_limit raised to 4096M with the guard's watchdog trigger at 3000 MB (tests/bootstrap.php,
+          # PCA_TEST_MEMORY_MB) and its deadline (PCA_TEST_DEADLINE), and a hard wall-clock limit on the whole process group. The solo result
+          # decides: killed (a test failed, a guard throw included), survived (the ledger applies), or dead again (it needs a proof).
+          # infection-out/solo-report.json keeps both results of every re-run mutant (uploaded per shard).
+          echo '[]' > "$GITHUB_WORKSPACE/solo-report-$SHARD.json"
+          [ -f infection-out/log.json ] || exit 0
+          S="$GITHUB_WORKSPACE/.github/scripts/infection-solo.py"
+          n="$(python3 "$S" plan --log infection-out/log.json --src src --base-dir "$RUNNER_TEMP/solo-base" --config infection.json5)"
+          echo "solo: $n line(s) with an errored or timed-out mutant"
+          [ "$n" -gt 0 ] || exit 0
+          ulimit -u $(( $(ps -u "$(id -u)" --no-headers | wc -l) + 1000 ))
+          sed -i 's|<ini name="memory_limit" value="[^"]*"/>|<ini name="memory_limit" value="4096M"/>|' phpunit.xml
+          grep -q 'value="4096M"' phpunit.xml || { echo "::error::the memory_limit line of phpunit.xml was not found"; exit 1; }
+          rm -rf "$RUNNER_TEMP/solo-current" && cp -R src "$RUNNER_TEMP/solo-current"
+          cp -R "$RUNNER_TEMP"/solo-base/. src/
+          git init -q . && git add src && git -c user.name=ci -c user.email=ci@localhost commit -q --allow-empty -m "solo base"
+          cp -R "$RUNNER_TEMP"/solo-current/. src/
+          export PCA_TEST_MEMORY_MB=3000
+          setsid vendor/bin/infection --coverage="$RUNNER_TEMP/coverage" --skip-initial-tests --only-covering-test-cases --configuration=infection.solo.json5 --threads=1 --no-progress --min-msi=0 --min-covered-msi=0 \
+            --git-diff-lines --git-diff-base=HEAD > "$RUNNER_TEMP/solo.out" 2>&1 &
+          P=$!
+          # inside the 60-minute job: the pass no longer re-runs the whole suite first, only the dead mutants
+          ( sleep 1500; kill -TERM -- -$P 2>/dev/null; sleep 20; kill -KILL -- -$P 2>/dev/null ) &
+          W=$!
+          wait $P || true
+          kill $W 2>/dev/null || true
+          kill -KILL -- -$P 2>/dev/null || true
+          tail -25 "$RUNNER_TEMP/solo.out"
+          [ -f infection-out/solo-log.json ] || { echo "::error::the solo pass produced no log (it was killed at the wall-clock limit or failed to start)"; exit 1; }
+          python3 "$S" merge --log infection-out/log.json --solo infection-out/solo-log.json --report infection-out/solo-report.json
+          cp infection-out/solo-report.json "$GITHUB_WORKSPACE/solo-report-$SHARD.json"
+      - name: Report
+        env:
+          FULL: ${{ (inputs.full || (startsWith(github.ref_name, 'ci/') && endsWith(github.ref_name, '-rc') || startsWith(github.ref_name, 'ci/gate-')) || contains(github.event.head_commit.message, '[force-full]')) }}
+        run: |
+          if [ "$FULL" = true ] && [ -e "$RUNNER_TEMP/carried.json" ]; then echo "::error::full run with carried mutants"; exit 1; fi
           D="$MONO/sdks/php-pca"; S="$D/infection-out/summary.json"
           A=(--src "$D/src" --files "${{ matrix.files }}" --summary "$S" --baseline infection-baseline.json --log "$D/infection-out/log.json")
           [ -f "$RUNNER_TEMP/carried.json" ] && A+=(--carried "$RUNNER_TEMP/carried.json")
           mkdir -p "$D/infection-out"
           python3 "$GITHUB_WORKSPACE/.github/scripts/infection-targeted.py" finish "${A[@]}"
-          python3 "$MONO/tools/pca-audit/native-mutation/php-survivors.py" "$S" "$D/src" survivors.json
+          python3 "$MONO/tools/pca-audit/native-mutation/php-survivors.py" "$S" "$D/src" survivors.json run-errors-${{ matrix.shard }}.json
           node -e '
             const st = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).stats;
             const pick = ["killedCount", "escapedCount", "errorCount", "syntaxErrorCount", "skippedCount", "ignoredCount", "timeOutCount", "notCoveredCount"];
@@ -158,19 +789,621 @@ jobs:
           ' "$S"
           node .github/scripts/mutation-shard-report.mjs --crate="$CRATE" --shard=${{ matrix.shard }} --of="$SHARDS" --tool=infection \
             --counts=counts.json --survivors=survivors.json --out=shard-${{ matrix.shard }}.json
+          # measured cost per file (the next plan: mutation-cost.json); no log = a fully carried targeted shard
+          [ -f "$D/infection-out/log.json" ] && python3 "$GITHUB_WORKSPACE/.github/scripts/infection-cost.py" --log "$D/infection-out/log.json" --shard ${{ matrix.shard }} --out cost-${{ matrix.shard }}.json || echo '{}' > cost-${{ matrix.shard }}.json
       - uses: actions/upload-artifact@v4
         with:
           name: shard-${{ matrix.shard }}
-          path: shard-${{ matrix.shard }}.json
+          path: |
+            shard-${{ matrix.shard }}.json
+            run-errors-${{ matrix.shard }}.json
+            solo-report-${{ matrix.shard }}.json
+            cost-${{ matrix.shard }}.json
       - uses: actions/upload-artifact@v4
         with:
           name: infection-baseline-${{ matrix.shard }}
           path: infection-baseline.json
           retention-days: 30
+      - name: Every mutant was run (none time-skipped)
+        run: |
+          # Infection does not run a mutant whose covering tests take longer than infection.json5 "timeout" and lists it nowhere
+          # (only skippedCount): such a mutant is neither killed nor a survivor the ledger can see, so the shard fails.
+          echo "timed out: $(node -p 'require("./counts.json").timeOut ?? 0'), errored (run errors, checked by the merge job): $(node -p 'require("./counts.json").error ?? 0')"
+          n="$(node -p 'require("./counts.json").skipped ?? 0')"
+          [ "$n" = 0 ] || { echo "::error::$n mutant(s) were time-skipped by Infection (never run): the no-time-skip patch (infection-patch.py) did not hold"; exit 1; }
+
+  shard2:
+    if: ${{ needs.reuse.outputs.skip != 'true' }}
+    needs: [reuse, host, coverage-merge]
+    name: shard ${{ matrix.shard }}/447 (${{ matrix.files }}${{ matrix.slice && format(' {0}', matrix.slice) || '' }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      # at most 60 shards at once, so the other languages' CI is not starved of org runners
+      max-parallel: 12 # fair share: about 24 runners per PCA repo (10 repos, about 180 shared runners); one repo must never starve the rest
+      matrix:
+        include:
+          # the opt-in native modules, each mutated with the same native library its own workflow builds (so their tests run instead
+          # of skipping, and no mutant of these files is left uncovered): pairing (blst + the GT shim), FHE (libsealc + the node-seal
+          # corpus), endemic LWE base OT (liblweot), FN-DSA (libfndsa), Groth16 (libpcazk). `native` selects the library steps and the coverage artifact.
+          # files whose own code is plain PHP but some of whose mutants only a loaded native library can tell apart
+          # every other file of src/, packed by measured cost: scripts/mutation-plan.py + mutation-cost.json (the plan guard in the
+          # Mutate step fails when one is missing)
+
+          # BEGIN generated plan (scripts/mutation-plan.py) (matrix 2 of 2)
+          - { shard: 257, files: 'src/Json.php', slice: '1/20' }
+          - { shard: 258, files: 'src/Json.php', slice: '2/20' }
+          - { shard: 259, files: 'src/Json.php', slice: '3/20' }
+          - { shard: 260, files: 'src/Json.php', slice: '4/20' }
+          - { shard: 261, files: 'src/Json.php', slice: '5/20' }
+          - { shard: 262, files: 'src/Json.php', slice: '6/20' }
+          - { shard: 263, files: 'src/Json.php', slice: '7/20' }
+          - { shard: 264, files: 'src/Json.php', slice: '8/20' }
+          - { shard: 265, files: 'src/Json.php', slice: '9/20' }
+          - { shard: 266, files: 'src/Json.php', slice: '10/20' }
+          - { shard: 267, files: 'src/Json.php', slice: '11/20' }
+          - { shard: 268, files: 'src/Json.php', slice: '12/20' }
+          - { shard: 269, files: 'src/Json.php', slice: '13/20' }
+          - { shard: 270, files: 'src/Json.php', slice: '14/20' }
+          - { shard: 271, files: 'src/Json.php', slice: '15/20' }
+          - { shard: 272, files: 'src/Json.php', slice: '16/20' }
+          - { shard: 273, files: 'src/Json.php', slice: '17/20' }
+          - { shard: 274, files: 'src/Json.php', slice: '18/20' }
+          - { shard: 275, files: 'src/Json.php', slice: '19/20' }
+          - { shard: 276, files: 'src/Json.php', slice: '20/20' }
+          - { shard: 277, files: 'src/KvStateStore.php,src/Wallet.php' }
+          - { shard: 278, files: 'src/LedgerLog.php,src/WalletPopulation.php' }
+          - { shard: 279, files: 'src/LessFfi.php,src/MeshIssue.php' }
+          - { shard: 280, files: 'src/Mesh.php', slice: '1/2' }
+          - { shard: 281, files: 'src/Mesh.php', slice: '2/2' }
+          - { shard: 282, files: 'src/MpcBaseOtAbort.php,src/Otel.php,src/UndoCoordinator.php' }
+          - { shard: 283, files: 'src/MpcEc.php', slice: '1/2' }
+          - { shard: 284, files: 'src/MpcEc.php', slice: '2/2' }
+          - { shard: 285, files: 'src/MpcField.php,src/MpcNetLoop.php,src/Symfony/PcaRequestSubscriber.php' }
+          - { shard: 286, files: 'src/MpcHybridOtAbort.php,src/OpensslMlKem.php,src/SignersMore.php' }
+          - { shard: 287, files: 'src/MpcMascot.php', slice: '1/2' }
+          - { shard: 288, files: 'src/MpcMascot.php', slice: '2/2' }
+          - { shard: 289, files: 'src/MpcNetMesh.php', slice: '1/40' }
+          - { shard: 290, files: 'src/MpcNetMesh.php', slice: '2/40' }
+          - { shard: 291, files: 'src/MpcNetMesh.php', slice: '3/40' }
+          - { shard: 292, files: 'src/MpcNetMesh.php', slice: '4/40' }
+          - { shard: 293, files: 'src/MpcNetMesh.php', slice: '5/40' }
+          - { shard: 294, files: 'src/MpcNetMesh.php', slice: '6/40' }
+          - { shard: 295, files: 'src/MpcNetMesh.php', slice: '7/40' }
+          - { shard: 296, files: 'src/MpcNetMesh.php', slice: '8/40' }
+          - { shard: 297, files: 'src/MpcNetMesh.php', slice: '9/40' }
+          - { shard: 298, files: 'src/MpcNetMesh.php', slice: '10/40' }
+          - { shard: 299, files: 'src/MpcNetMesh.php', slice: '11/40' }
+          - { shard: 300, files: 'src/MpcNetMesh.php', slice: '12/40' }
+          - { shard: 301, files: 'src/MpcNetMesh.php', slice: '13/40' }
+          - { shard: 302, files: 'src/MpcNetMesh.php', slice: '14/40' }
+          - { shard: 303, files: 'src/MpcNetMesh.php', slice: '15/40' }
+          - { shard: 304, files: 'src/MpcNetMesh.php', slice: '16/40' }
+          - { shard: 305, files: 'src/MpcNetMesh.php', slice: '17/40' }
+          - { shard: 306, files: 'src/MpcNetMesh.php', slice: '18/40' }
+          - { shard: 307, files: 'src/MpcNetMesh.php', slice: '19/40' }
+          - { shard: 308, files: 'src/MpcNetMesh.php', slice: '20/40' }
+          - { shard: 309, files: 'src/MpcNetMesh.php', slice: '21/40' }
+          - { shard: 310, files: 'src/MpcNetMesh.php', slice: '22/40' }
+          - { shard: 311, files: 'src/MpcNetMesh.php', slice: '23/40' }
+          - { shard: 312, files: 'src/MpcNetMesh.php', slice: '24/40' }
+          - { shard: 313, files: 'src/MpcNetMesh.php', slice: '25/40' }
+          - { shard: 314, files: 'src/MpcNetMesh.php', slice: '26/40' }
+          - { shard: 315, files: 'src/MpcNetMesh.php', slice: '27/40' }
+          - { shard: 316, files: 'src/MpcNetMesh.php', slice: '28/40' }
+          - { shard: 317, files: 'src/MpcNetMesh.php', slice: '29/40' }
+          - { shard: 318, files: 'src/MpcNetMesh.php', slice: '30/40' }
+          - { shard: 319, files: 'src/MpcNetMesh.php', slice: '31/40' }
+          - { shard: 320, files: 'src/MpcNetMesh.php', slice: '32/40' }
+          - { shard: 321, files: 'src/MpcNetMesh.php', slice: '33/40' }
+          - { shard: 322, files: 'src/MpcNetMesh.php', slice: '34/40' }
+          - { shard: 323, files: 'src/MpcNetMesh.php', slice: '35/40' }
+          - { shard: 324, files: 'src/MpcNetMesh.php', slice: '36/40' }
+          - { shard: 325, files: 'src/MpcNetMesh.php', slice: '37/40' }
+          - { shard: 326, files: 'src/MpcNetMesh.php', slice: '38/40' }
+          - { shard: 327, files: 'src/MpcNetMesh.php', slice: '39/40' }
+          - { shard: 328, files: 'src/MpcNetMesh.php', slice: '40/40' }
+          - { shard: 329, files: 'src/MpcNetOffline.php', slice: '1/19' }
+          - { shard: 330, files: 'src/MpcNetOffline.php', slice: '2/19' }
+          - { shard: 331, files: 'src/MpcNetOffline.php', slice: '3/19' }
+          - { shard: 332, files: 'src/MpcNetOffline.php', slice: '4/19' }
+          - { shard: 333, files: 'src/MpcNetOffline.php', slice: '5/19' }
+          - { shard: 334, files: 'src/MpcNetOffline.php', slice: '6/19' }
+          - { shard: 335, files: 'src/MpcNetOffline.php', slice: '7/19' }
+          - { shard: 336, files: 'src/MpcNetOffline.php', slice: '8/19' }
+          - { shard: 337, files: 'src/MpcNetOffline.php', slice: '9/19' }
+          - { shard: 338, files: 'src/MpcNetOffline.php', slice: '10/19' }
+          - { shard: 339, files: 'src/MpcNetOffline.php', slice: '11/19' }
+          - { shard: 340, files: 'src/MpcNetOffline.php', slice: '12/19' }
+          - { shard: 341, files: 'src/MpcNetOffline.php', slice: '13/19' }
+          - { shard: 342, files: 'src/MpcNetOffline.php', slice: '14/19' }
+          - { shard: 343, files: 'src/MpcNetOffline.php', slice: '15/19' }
+          - { shard: 344, files: 'src/MpcNetOffline.php', slice: '16/19' }
+          - { shard: 345, files: 'src/MpcNetOffline.php', slice: '17/19' }
+          - { shard: 346, files: 'src/MpcNetOffline.php', slice: '18/19' }
+          - { shard: 347, files: 'src/MpcNetOffline.php', slice: '19/19' }
+          - { shard: 348, files: 'src/MpcNetProtocol.php', slice: '1/32' }
+          - { shard: 349, files: 'src/MpcNetProtocol.php', slice: '2/32' }
+          - { shard: 350, files: 'src/MpcNetProtocol.php', slice: '3/32' }
+          - { shard: 351, files: 'src/MpcNetProtocol.php', slice: '4/32' }
+          - { shard: 352, files: 'src/MpcNetProtocol.php', slice: '5/32' }
+          - { shard: 353, files: 'src/MpcNetProtocol.php', slice: '6/32' }
+          - { shard: 354, files: 'src/MpcNetProtocol.php', slice: '7/32' }
+          - { shard: 355, files: 'src/MpcNetProtocol.php', slice: '8/32' }
+          - { shard: 356, files: 'src/MpcNetProtocol.php', slice: '9/32' }
+          - { shard: 357, files: 'src/MpcNetProtocol.php', slice: '10/32' }
+          - { shard: 358, files: 'src/MpcNetProtocol.php', slice: '11/32' }
+          - { shard: 359, files: 'src/MpcNetProtocol.php', slice: '12/32' }
+          - { shard: 360, files: 'src/MpcNetProtocol.php', slice: '13/32' }
+          - { shard: 361, files: 'src/MpcNetProtocol.php', slice: '14/32' }
+          - { shard: 362, files: 'src/MpcNetProtocol.php', slice: '15/32' }
+          - { shard: 363, files: 'src/MpcNetProtocol.php', slice: '16/32' }
+          - { shard: 364, files: 'src/MpcNetProtocol.php', slice: '17/32' }
+          - { shard: 365, files: 'src/MpcNetProtocol.php', slice: '18/32' }
+          - { shard: 366, files: 'src/MpcNetProtocol.php', slice: '19/32' }
+          - { shard: 367, files: 'src/MpcNetProtocol.php', slice: '20/32' }
+          - { shard: 368, files: 'src/MpcNetProtocol.php', slice: '21/32' }
+          - { shard: 369, files: 'src/MpcNetProtocol.php', slice: '22/32' }
+          - { shard: 370, files: 'src/MpcNetProtocol.php', slice: '23/32' }
+          - { shard: 371, files: 'src/MpcNetProtocol.php', slice: '24/32' }
+          - { shard: 372, files: 'src/MpcNetProtocol.php', slice: '25/32' }
+          - { shard: 373, files: 'src/MpcNetProtocol.php', slice: '26/32' }
+          - { shard: 374, files: 'src/MpcNetProtocol.php', slice: '27/32' }
+          - { shard: 375, files: 'src/MpcNetProtocol.php', slice: '28/32' }
+          - { shard: 376, files: 'src/MpcNetProtocol.php', slice: '29/32' }
+          - { shard: 377, files: 'src/MpcNetProtocol.php', slice: '30/32' }
+          - { shard: 378, files: 'src/MpcNetProtocol.php', slice: '31/32' }
+          - { shard: 379, files: 'src/MpcNetProtocol.php', slice: '32/32' }
+          - { shard: 380, files: 'src/MpcOtExtReceiver.php', slice: '1/2' }
+          - { shard: 381, files: 'src/MpcOtExtReceiver.php', slice: '2/2' }
+          - { shard: 382, files: 'src/MpcOtExtSender.php', slice: '1/3' }
+          - { shard: 383, files: 'src/MpcOtExtSender.php', slice: '2/3' }
+          - { shard: 384, files: 'src/MpcOtExtSender.php', slice: '3/3' }
+          - { shard: 385, files: 'src/MpcOtx.php', slice: '1/12' }
+          - { shard: 386, files: 'src/MpcOtx.php', slice: '2/12' }
+          - { shard: 387, files: 'src/MpcOtx.php', slice: '3/12' }
+          - { shard: 388, files: 'src/MpcOtx.php', slice: '4/12' }
+          - { shard: 389, files: 'src/MpcOtx.php', slice: '5/12' }
+          - { shard: 390, files: 'src/MpcOtx.php', slice: '6/12' }
+          - { shard: 391, files: 'src/MpcOtx.php', slice: '7/12' }
+          - { shard: 392, files: 'src/MpcOtx.php', slice: '8/12' }
+          - { shard: 393, files: 'src/MpcOtx.php', slice: '9/12' }
+          - { shard: 394, files: 'src/MpcOtx.php', slice: '10/12' }
+          - { shard: 395, files: 'src/MpcOtx.php', slice: '11/12' }
+          - { shard: 396, files: 'src/MpcOtx.php', slice: '12/12' }
+          - { shard: 397, files: 'src/MpcSharing.php,src/StoreConformance.php' }
+          - { shard: 398, files: 'src/MpcSpdz.php,src/Undo.php' }
+          - { shard: 399, files: 'src/OpensslPq.php,src/Spiffe.php' }
+          - { shard: 400, files: 'src/OptimisticAdjudication.php', slice: '1/2' }
+          - { shard: 401, files: 'src/OptimisticAdjudication.php', slice: '2/2' }
+          - { shard: 402, files: 'src/Passport.php,src/StoreConformancePcaState.php' }
+          - { shard: 403, files: 'src/Payments.php', slice: '1/2' }
+          - { shard: 404, files: 'src/Payments.php', slice: '2/2' }
+          - { shard: 405, files: 'src/Pca.php', slice: '1/4' }
+          - { shard: 406, files: 'src/Pca.php', slice: '2/4' }
+          - { shard: 407, files: 'src/Pca.php', slice: '3/4' }
+          - { shard: 408, files: 'src/Pca.php', slice: '4/4' }
+          - { shard: 409, files: 'src/PolicyBridge.php', slice: '1/3' }
+          - { shard: 410, files: 'src/PolicyBridge.php', slice: '2/3' }
+          - { shard: 411, files: 'src/PolicyBridge.php', slice: '3/3' }
+          - { shard: 412, files: 'src/PolicyCi.php', slice: '1/6' }
+          - { shard: 413, files: 'src/PolicyCi.php', slice: '2/6' }
+          - { shard: 414, files: 'src/PolicyCi.php', slice: '3/6' }
+          - { shard: 415, files: 'src/PolicyCi.php', slice: '4/6' }
+          - { shard: 416, files: 'src/PolicyCi.php', slice: '5/6' }
+          - { shard: 417, files: 'src/PolicyCi.php', slice: '6/6' }
+          - { shard: 418, files: 'src/Predicates.php', slice: '1/3' }
+          - { shard: 419, files: 'src/Predicates.php', slice: '2/3' }
+          - { shard: 420, files: 'src/Predicates.php', slice: '3/3' }
+          - { shard: 421, files: 'src/Prohibitions.php', slice: '1/2' }
+          - { shard: 422, files: 'src/Prohibitions.php', slice: '2/2' }
+          - { shard: 423, files: 'src/RatchetAccumulator.php', slice: '1/3' }
+          - { shard: 424, files: 'src/RatchetAccumulator.php', slice: '2/3' }
+          - { shard: 425, files: 'src/RatchetAccumulator.php', slice: '3/3' }
+          - { shard: 426, files: 'src/Risk.php', slice: '1/2' }
+          - { shard: 427, files: 'src/Risk.php', slice: '2/2' }
+          - { shard: 428, files: 'src/Rotate.php,src/Sdjwt.php' }
+          - { shard: 429, files: 'src/SafeRegex.php', slice: '1/3' }
+          - { shard: 430, files: 'src/SafeRegex.php', slice: '2/3' }
+          - { shard: 431, files: 'src/SafeRegex.php', slice: '3/3' }
+          - { shard: 432, files: 'src/SandboxWasmHost.php', slice: '1/2' }
+          - { shard: 433, files: 'src/SandboxWasmHost.php', slice: '2/2' }
+          - { shard: 434, files: 'src/Scitt.php', slice: '1/2' }
+          - { shard: 435, files: 'src/Scitt.php', slice: '2/2' }
+          - { shard: 436, files: 'src/ScittLog.php', slice: '1/3' }
+          - { shard: 437, files: 'src/ScittLog.php', slice: '2/3' }
+          - { shard: 438, files: 'src/ScittLog.php', slice: '3/3' }
+          - { shard: 439, files: 'src/Signals.php,src/WalletCard.php' }
+          - { shard: 440, files: 'src/SigstoreBundle.php', slice: '1/2' }
+          - { shard: 441, files: 'src/SigstoreBundle.php', slice: '2/2' }
+          - { shard: 442, files: 'src/Vdf.php', slice: '1/3' }
+          - { shard: 443, files: 'src/Vdf.php', slice: '2/3' }
+          - { shard: 444, files: 'src/Vdf.php', slice: '3/3' }
+          - { shard: 445, files: 'src/WalletOmega.php', slice: '1/3' }
+          - { shard: 446, files: 'src/WalletOmega.php', slice: '2/3' }
+          - { shard: 447, files: 'src/WalletOmega.php', slice: '3/3' }
+          # END generated plan
+    steps:
+      - uses: actions/checkout@v4
+      - name: OpenSSL 3.5 (cached)
+        id: ossl
+        uses: actions/cache@v4
+        with:
+          path: /opt/openssl35
+          key: openssl-3.5.9-ubuntu-24.04
+      - name: Build OpenSSL 3.5
+        if: steps.ossl.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 https://github.com/openssl/openssl/releases/download/openssl-3.5.9/openssl-3.5.9.tar.gz | tar xz
+          cd openssl-3.5.9 && ./Configure --prefix=/opt/openssl35 --libdir=lib shared no-tests > /dev/null
+          make -j4 > /dev/null && sudo make install_sw > /dev/null
+          LD_LIBRARY_PATH=/opt/openssl35/lib /opt/openssl35/bin/openssl version
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.3'
+          extensions: sodium, json, mbstring, intl, gd, zip, ffi, openssl, gmp
+          ini-values: ffi.enable=true
+          coverage: pcov
+          tools: composer
+      # pcov.enabled=1 replaces the engine's executor with PCOV's own loop, which sends every opcode through its trace hook even
+      # while nothing is collected: every PHPUnit process of the job ran 2-4x slower (the analyzer grid cases, 46 s / 27 s in the
+      # CI job, passed the 100 s deadline in the baseline). PCOV stays loaded but off; only the runs that collect coverage (each
+      # Infection initial run, --initial-tests-php-options below) turn it on, so the baseline and every mutant run without it.
+      - name: PCOV loaded but off outside coverage runs
+        run: |
+          # setup-php writes pcov.enabled=1 into php.ini itself, which a scan-directory file does not reliably override: turn it off where it is set
+          for f in $(php -r 'echo php_ini_loaded_file(), ",", php_ini_scanned_files();' | tr ',' '\n' | sed 's/^ *//' | grep .); do
+            sudo sed -i -E 's/^[[:space:]]*pcov\.enabled[[:space:]]*=.*/pcov.enabled=0/' "$f"
+          done
+          [ "$(php -r 'echo extension_loaded("pcov") ? (int)ini_get("pcov.enabled") : "missing";')" = 0 ] || { echo "::error::PCOV is not loaded-and-off"; exit 1; }
+          [ "$(php -d pcov.enabled=1 -r 'echo (int)ini_get("pcov.enabled");')" = 1 ] || { echo "::error::-d pcov.enabled=1 does not turn PCOV on"; exit 1; }
+      - name: libyaml (the YAML authoring loader parses with libyaml over ext-ffi)
+        run: sudo apt-get update -q && sudo apt-get install -y -q libyaml-dev
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Flagship tooling + source layout (+ libatlas_less -> ATLAS_PCA_LIBLESS, so the LESS branches are tested)
+        env:
+          LESS: '1'
+        run: .github/scripts/mutation-layout.sh "$CRATE"
+      - name: blst + the GT shim (pairing module; same build as the pairing workflow)
+        if: ${{ matrix.native == 'pairing' }}
+        run: |
+          git clone --quiet --depth 1 --branch "$BLST_TAG" https://github.com/supranational/blst "$RUNNER_TEMP/blst"
+          test "$(git -C "$RUNNER_TEMP/blst" rev-parse HEAD)" = "$BLST_COMMIT"
+          D="$MONO/sdks/php-pca/native"; mkdir -p "$D/build"
+          cc -O2 -fPIC -shared -D__BLST_PORTABLE__ -I"$RUNNER_TEMP/blst/bindings" \
+            -o "$D/build/libblst.so" \
+            "$D/pca_gt.c" "$RUNNER_TEMP/blst/src/server.c" "$RUNNER_TEMP/blst/build/assembly.S"
+          echo "PCA_BLST_LIB=$D/build/libblst.so" >> "$GITHUB_ENV"
+      - name: node-seal reference corpus + libsealc (FHE module; same build as the FHE workflow)
+        if: ${{ matrix.native == 'fhe' }}
+        run: |
+          .github/scripts/fhe-seal-corpus.sh "$RUNNER_TEMP/fhe-seal.json.gz" "$MONO/tools/pca-audit/oracles/fhe-seal.mts"
+          echo "ATLAS_PCA_LIBSEALC=$(.github/scripts/build-libsealc.sh "$SEAL_TAG" "$RUNNER_TEMP/seal")/libsealc.so" >> "$GITHUB_ENV"
+          echo "PCA_FHE_SEAL_CORPUS=$RUNNER_TEMP/fhe-seal.json.gz" >> "$GITHUB_ENV"
+          echo "PCA_FHE_SEAL_REQUIRED=1" >> "$GITHUB_ENV"
+      - name: liblweot (endemic OT module; same build as the lwe-ot workflow)
+        if: ${{ matrix.native == 'lwe-ot' }}
+        run: |
+          echo "ATLAS_PCA_LIBLWEOT=$(.github/scripts/build-liblweot.sh "$RUNNER_TEMP/lweot" "$MONO/packages/pca-mpc-lwe-ot-wasm/crate" | tail -1)/liblweot.so" >> "$GITHUB_ENV"
+          echo "ATLAS_PCA_LIBLWEOT_REQUIRED=1" >> "$GITHUB_ENV"
+      - name: wasmtime host (built once by the host job; the whole suite runs in every shard's baseline)
+        uses: actions/download-artifact@v4
+        with:
+          name: wasmtime-host
+          path: ${{ runner.temp }}/host-out
+      - name: Export the host pin
+        run: |
+          chmod +x "$RUNNER_TEMP/host-out/pca-wasmtime-host"
+          { echo "PCA_WASMTIME_HOST_BIN=$RUNNER_TEMP/host-out/pca-wasmtime-host"; echo "PCA_WASMTIME_HOST_SHA256=$(cat "$RUNNER_TEMP/host-out/host.sha256")"; } >> "$GITHUB_ENV"
+      - name: libpcazk (Groth16 module; same build as the zk workflow)
+        if: ${{ matrix.native == 'zk' }}
+        run: |
+          echo "ATLAS_PCA_LIBPCAZK=$(.github/scripts/build-libpcazk.sh "$RUNNER_TEMP/pcazk" "$MONO/packages/pca-zk/crate" | tail -1)/libpcazk.so" >> "$GITHUB_ENV"
+          echo "ATLAS_PCA_LIBPCAZK_REQUIRED=1" >> "$GITHUB_ENV"
+      - name: libfndsa (FN-DSA module; same build as the FN-DSA workflow)
+        if: ${{ matrix.native == 'fndsa' }}
+        run: |
+          echo "ATLAS_PCA_LIBFNDSA=$(.github/scripts/build-libfndsa.sh "$RUNNER_TEMP/fndsa" "$MONO/packages/pca-fndsa-wasm/crate" | tail -1)/libfndsa.so" >> "$GITHUB_ENV"
+          echo "ATLAS_PCA_LIBFNDSA_REQUIRED=1" >> "$GITHUB_ENV"
+      - name: RSA DPoP oracle corpus (generated, never committed)
+        run: .github/scripts/dpop-rsa-corpus.sh "$MONO/sdks/php-pca/test-data/ref-dpop-rsa.json.gz"
+      - name: Oracle cases that carry private keys (generated, never committed)
+        run: .github/scripts/gen-secret-corpus.sh "$MONO/sdks/php-pca/test-data" oprf:oprf core-frost-swift:frost mpc-ot:mpc-ot attest-eat:attest-eat abe-go:abe frost-dkg:frost-dkg
+      - name: Coverage of this environment (from the coverage job - the unmutated oracle, green, per-test coverage + JUnit times)
+        uses: actions/download-artifact@v4
+        with:
+          name: coverage-${{ matrix.native || 'base' }}
+          path: ${{ runner.temp }}/coverage
+      - name: Baseline (targeted mode)
+        # a sliced shard always mutates its whole slice (its baseline holds only the slice)
+        if: ${{ !(inputs.full || (startsWith(github.ref_name, 'ci/') && endsWith(github.ref_name, '-rc') || startsWith(github.ref_name, 'ci/gate-')) || contains(github.event.head_commit.message, '[force-full]')) && !matrix.slice }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASELINE: ${{ inputs.baseline_run }}
+          SHARD: ${{ matrix.shard }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/baseline-in"
+          ids="$BASELINE"
+          if [ -z "$ids" ]; then
+            ids="$(gh run list -R "$GITHUB_REPOSITORY" --workflow mutation.yml --branch "$GITHUB_REF_NAME" --limit 20 \
+                     --json databaseId -q '.[].databaseId' | grep -vx "$GITHUB_RUN_ID" || true)"
+          fi
+          for id in $ids; do
+            if gh run download "$id" -R "$GITHUB_REPOSITORY" -n "infection-baseline-$SHARD" -D "$RUNNER_TEMP/baseline-in" 2>/dev/null \
+               && [ -s "$RUNNER_TEMP/baseline-in/infection-baseline.json" ]; then
+              echo "INFECTION_BASELINE=$RUNNER_TEMP/baseline-in/infection-baseline.json" >> "$GITHUB_ENV"
+              echo "targeted: shard $SHARD seeded from run $id"; exit 0
+            fi
+          done
+          echo "::notice::shard $SHARD: no baseline found, full run (seeds the baseline for the next run)"
+      - name: Per-test limits
+        working-directory: ${{ env.MONO }}/sdks/php-pca
+        run: |
+          # a test of a mutant run gets 2x its own time in the unmutated coverage run (at least 30 s), and 4x (at least 60 s) in the second
+          # pass of a mutant that overran: tests/bootstrap.php reads these files (PCA_TEST_LIMITS), so a hang costs the limit of the
+          # test it hangs in and not the sum of every covering test. A test without a time takes PCA_TEST_DEADLINE and is listed.
+          P="$GITHUB_WORKSPACE/.github/scripts/infection-pertest.py"
+          python3 "$P" selftest
+          python3 "$GITHUB_WORKSPACE/.github/scripts/infection-retime.py" selftest
+          python3 "$P" limits --junit "$RUNNER_TEMP/coverage/junit.xml" --out "$RUNNER_TEMP/pertest-limits-1.json" --mult 2 --floor 30
+          python3 "$P" limits --junit "$RUNNER_TEMP/coverage/junit.xml" --out "$RUNNER_TEMP/pertest-limits-2.json" --mult 4 --floor 60
+      - name: Mutate
+        working-directory: ${{ env.MONO }}/sdks/php-pca
+        env:
+          PCA_TEST_LIMITS: ${{ runner.temp }}/pertest-limits-1.json
+          PCA_TEST_LIMITS_LOG: ${{ runner.temp }}/pertest-nobaseline.log
+          FILES: ${{ matrix.files }}
+          SLICE: ${{ matrix.slice }}
+          FULL: ${{ (inputs.full || (startsWith(github.ref_name, 'ci/') && endsWith(github.ref_name, '-rc') || startsWith(github.ref_name, 'ci/gate-')) || contains(github.event.head_commit.message, '[force-full]')) }}
+        run: |
+          # a full run (and a sliced shard) carries NOTHING from any baseline: no baseline is loaded, and none may be set here
+          if [ "$FULL" = true ] && [ -n "${INFECTION_BASELINE:-}" ]; then echo "::error::full run with a baseline set"; exit 1; fi
+          # every file of src/, subdirectories included, belongs to a shard of the matrix above and nothing else is listed
+          diff <(find src -name '*.php' | sort) <(grep -E '^ +- \{ shard:' "$GITHUB_WORKSPACE/.github/workflows/mutation.yml" | cut -d"'" -f2 | tr ',' '\n' | sort -u)
+          # the same vendor tree as the coverage job (Infection + its patches); no baseline run here: the coverage job ran the
+          # unmutated oracle green in this same environment, and Infection mutates against that run (--skip-initial-tests)
+          "$GITHUB_WORKSPACE/.github/scripts/infection-setup.sh"
+          # 4 runner vCPUs, 4 mutant processes; each runs only its covering test cases (--only-covering-test-cases)
+          INF=(vendor/bin/infection --coverage="$RUNNER_TEMP/coverage" --skip-initial-tests --only-covering-test-cases --threads=4 --no-progress --min-msi=0 --min-covered-msi=0)
+          # a mutant that lets a forked child escape (StoreConformance race) must hit a process cap, not take the runner down
+          # (shard 13 lost its runner twice at ~60 min): at most 1000 more processes for this user under Infection
+          ulimit -u $(( $(ps -u "$(id -u)" --no-headers | wc -l) + 1000 ))
+          # --no-progress keeps the log small, and Infection prints nothing until it ends: a heartbeat every 5 min shows how far a shard
+          # cut at its limit got (the per-mutant PHPUnit configs and mutated files Infection leaves in its temp dir, the PHPUnit
+          # processes running, the temp dir size). Print only; it changes nothing Infection does.
+          ( while sleep 300; do d="${TMPDIR:-/tmp}/infection"; echo "progress $(date -u +%H:%M): $(find "$d" -name 'phpunitConfiguration*' 2>/dev/null | wc -l) mutant PHPUnit configs, $(find "$d" -name 'mutant*' 2>/dev/null | wc -l) mutant files, $(ps -eo args | grep -c '[v]endor/bin/phpunit') PHPUnit running, $(du -sk "$d" 2>/dev/null | cut -f1) KiB in the temp dir"; done ) & HB=$!; trap 'kill $HB 2>/dev/null || true' EXIT
+          if [ -n "${SLICE:-}" ]; then
+            # mutate only the lines of slice k/n of the one file: a throwaway git base in which exactly those lines differ
+            # (a trailing comment), then --git-diff-lines; cuts fall on method-closing lines ("    }"), so no node spans two slices
+            mkdir -p "$RUNNER_TEMP/git-base"
+            python3 "$GITHUB_WORKSPACE/.github/scripts/infection-slice.py" "$FILES" "$SLICE" "$RUNNER_TEMP/git-base"
+            cp -R src "$RUNNER_TEMP/src-current"
+            cp -R "$RUNNER_TEMP"/git-base/. src/
+            git init -q . && git add src && git -c user.name=ci -c user.email=ci@localhost commit -qm "slice base"
+            cp -R "$RUNNER_TEMP"/src-current/. src/
+            set -o pipefail; "${INF[@]}" --git-diff-lines --git-diff-base=HEAD 2>&1 | tee "$RUNNER_TEMP/infection.out" | tail -25 || { grep -aE "Exception|Error:|deadline|memory|Fatal" "$RUNNER_TEMP/infection.out" | head -20; exit 1; }
+            exit 0
+          fi
+          if [ -z "${INFECTION_BASELINE:-}" ]; then
+            set -o pipefail; "${INF[@]}" --filter="$FILES" 2>&1 | tee "$RUNNER_TEMP/infection.out" | tail -25 || { grep -aE "Exception|Error:|deadline|memory|Fatal" "$RUNNER_TEMP/infection.out" | head -20; exit 1; }
+            exit 0
+          fi
+          T="$GITHUB_WORKSPACE/.github/scripts/infection-targeted.py"
+          n="$(python3 "$T" plan --baseline "$INFECTION_BASELINE" --src src --files "$FILES" --base-dir "$RUNNER_TEMP/git-base" \
+                 --carried "$RUNNER_TEMP/carried.json")"
+          echo "targeted: $n target line(s)"
+          [ "$n" -gt 0 ] || exit 0
+          # a throwaway git base in which exactly the target lines differ: --git-diff-lines then mutates only those
+          cp -R src "$RUNNER_TEMP/src-current"
+          cp -R "$RUNNER_TEMP"/git-base/. src/
+          git init -q . && git add src && git -c user.name=ci -c user.email=ci@localhost commit -qm "infection base"
+          cp -R "$RUNNER_TEMP"/src-current/. src/
+          git diff --stat HEAD -- src
+          set -o pipefail; "${INF[@]}" --git-diff-lines --git-diff-base=HEAD 2>&1 | tee "$RUNNER_TEMP/infection.out" | tail -25 || { grep -aE "Exception|Error:|deadline|memory|Fatal" "$RUNNER_TEMP/infection.out" | head -20; exit 1; }
+      - name: Re-run timed-out mutants at twice the timeout
+        working-directory: ${{ env.MONO }}/sdks/php-pca
+        env:
+          PCA_TEST_LIMITS: ${{ runner.temp }}/pertest-limits-2.json
+          PCA_TEST_LIMITS_LOG: ${{ runner.temp }}/pertest-nobaseline.log
+        run: |
+          # a timeout is not a kill: each timed-out mutant (a process timeout, or a test over its own limit) runs once more at twice the
+          # limit (4x per test), and only a second timeout counts
+          # (then the run-error gate needs a proof that the mutant itself never finishes)
+          [ -f infection-out/log.json ] || exit 0
+          R="$GITHUB_WORKSPACE/.github/scripts/infection-retime.py"
+          n="$(python3 "$R" plan --log infection-out/log.json --src src --base-dir "$RUNNER_TEMP/retime-base" --config infection.json5)"
+          echo "retime: $n line(s) with a timed-out mutant"
+          [ -s "$RUNNER_TEMP/pertest-nobaseline.log" ] && { echo "tests without a baseline (default limit):"; sort -u "$RUNNER_TEMP/pertest-nobaseline.log" | head -20; }
+          [ "$n" -gt 0 ] || exit 0
+          ulimit -u $(( $(ps -u "$(id -u)" --no-headers | wc -l) + 1000 ))
+          rm -rf "$RUNNER_TEMP/retime-current" && cp -R src "$RUNNER_TEMP/retime-current"
+          cp -R "$RUNNER_TEMP"/retime-base/. src/
+          git init -q . && git add src && git -c user.name=ci -c user.email=ci@localhost commit -qm "retime base"
+          cp -R "$RUNNER_TEMP"/retime-current/. src/
+          set -o pipefail; vendor/bin/infection --coverage="$RUNNER_TEMP/coverage" --skip-initial-tests --only-covering-test-cases --configuration=infection.retime.json5 --threads=4 --no-progress --min-msi=0 --min-covered-msi=0 \
+            --git-diff-lines --git-diff-base=HEAD 2>&1 | tee "$RUNNER_TEMP/infection.out" | tail -25 || { grep -aE "Exception|Error:|deadline|memory|Fatal" "$RUNNER_TEMP/infection.out" | head -20; exit 1; }
+          python3 "$R" merge --log infection-out/log.json --retime infection-out/retime-log.json
+      - name: Re-run every errored or timed-out mutant alone
+        working-directory: ${{ env.MONO }}/sdks/php-pca
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          # A dead PHPUnit process (memory fatal, killed) or a timeout is not a kill. Each such mutant gets ONE solo pass: one thread
+          # (one mutant, one PHPUnit process), memory_limit raised to 4096M with the guard's watchdog trigger at 3000 MB (tests/bootstrap.php,
+          # PCA_TEST_MEMORY_MB) and its deadline (PCA_TEST_DEADLINE), and a hard wall-clock limit on the whole process group. The solo result
+          # decides: killed (a test failed, a guard throw included), survived (the ledger applies), or dead again (it needs a proof).
+          # infection-out/solo-report.json keeps both results of every re-run mutant (uploaded per shard).
+          echo '[]' > "$GITHUB_WORKSPACE/solo-report-$SHARD.json"
+          [ -f infection-out/log.json ] || exit 0
+          S="$GITHUB_WORKSPACE/.github/scripts/infection-solo.py"
+          n="$(python3 "$S" plan --log infection-out/log.json --src src --base-dir "$RUNNER_TEMP/solo-base" --config infection.json5)"
+          echo "solo: $n line(s) with an errored or timed-out mutant"
+          [ "$n" -gt 0 ] || exit 0
+          ulimit -u $(( $(ps -u "$(id -u)" --no-headers | wc -l) + 1000 ))
+          sed -i 's|<ini name="memory_limit" value="[^"]*"/>|<ini name="memory_limit" value="4096M"/>|' phpunit.xml
+          grep -q 'value="4096M"' phpunit.xml || { echo "::error::the memory_limit line of phpunit.xml was not found"; exit 1; }
+          rm -rf "$RUNNER_TEMP/solo-current" && cp -R src "$RUNNER_TEMP/solo-current"
+          cp -R "$RUNNER_TEMP"/solo-base/. src/
+          git init -q . && git add src && git -c user.name=ci -c user.email=ci@localhost commit -q --allow-empty -m "solo base"
+          cp -R "$RUNNER_TEMP"/solo-current/. src/
+          export PCA_TEST_MEMORY_MB=3000
+          setsid vendor/bin/infection --coverage="$RUNNER_TEMP/coverage" --skip-initial-tests --only-covering-test-cases --configuration=infection.solo.json5 --threads=1 --no-progress --min-msi=0 --min-covered-msi=0 \
+            --git-diff-lines --git-diff-base=HEAD > "$RUNNER_TEMP/solo.out" 2>&1 &
+          P=$!
+          # inside the 60-minute job: the pass no longer re-runs the whole suite first, only the dead mutants
+          ( sleep 1500; kill -TERM -- -$P 2>/dev/null; sleep 20; kill -KILL -- -$P 2>/dev/null ) &
+          W=$!
+          wait $P || true
+          kill $W 2>/dev/null || true
+          kill -KILL -- -$P 2>/dev/null || true
+          tail -25 "$RUNNER_TEMP/solo.out"
+          [ -f infection-out/solo-log.json ] || { echo "::error::the solo pass produced no log (it was killed at the wall-clock limit or failed to start)"; exit 1; }
+          python3 "$S" merge --log infection-out/log.json --solo infection-out/solo-log.json --report infection-out/solo-report.json
+          cp infection-out/solo-report.json "$GITHUB_WORKSPACE/solo-report-$SHARD.json"
+      - name: Report
+        env:
+          FULL: ${{ (inputs.full || (startsWith(github.ref_name, 'ci/') && endsWith(github.ref_name, '-rc') || startsWith(github.ref_name, 'ci/gate-')) || contains(github.event.head_commit.message, '[force-full]')) }}
+        run: |
+          if [ "$FULL" = true ] && [ -e "$RUNNER_TEMP/carried.json" ]; then echo "::error::full run with carried mutants"; exit 1; fi
+          D="$MONO/sdks/php-pca"; S="$D/infection-out/summary.json"
+          A=(--src "$D/src" --files "${{ matrix.files }}" --summary "$S" --baseline infection-baseline.json --log "$D/infection-out/log.json")
+          [ -f "$RUNNER_TEMP/carried.json" ] && A+=(--carried "$RUNNER_TEMP/carried.json")
+          mkdir -p "$D/infection-out"
+          python3 "$GITHUB_WORKSPACE/.github/scripts/infection-targeted.py" finish "${A[@]}"
+          python3 "$MONO/tools/pca-audit/native-mutation/php-survivors.py" "$S" "$D/src" survivors.json run-errors-${{ matrix.shard }}.json
+          node -e '
+            const st = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).stats;
+            const pick = ["killedCount", "escapedCount", "errorCount", "syntaxErrorCount", "skippedCount", "ignoredCount", "timeOutCount", "notCoveredCount"];
+            const c = {}; for (const k of pick) if (st[k] !== undefined) c[k.replace(/Count$/, "")] = st[k];
+            require("fs").writeFileSync("counts.json", JSON.stringify(c));
+          ' "$S"
+          node .github/scripts/mutation-shard-report.mjs --crate="$CRATE" --shard=${{ matrix.shard }} --of="$SHARDS" --tool=infection \
+            --counts=counts.json --survivors=survivors.json --out=shard-${{ matrix.shard }}.json
+          # measured cost per file (the next plan: mutation-cost.json); no log = a fully carried targeted shard
+          [ -f "$D/infection-out/log.json" ] && python3 "$GITHUB_WORKSPACE/.github/scripts/infection-cost.py" --log "$D/infection-out/log.json" --shard ${{ matrix.shard }} --out cost-${{ matrix.shard }}.json || echo '{}' > cost-${{ matrix.shard }}.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shard-${{ matrix.shard }}
+          path: |
+            shard-${{ matrix.shard }}.json
+            run-errors-${{ matrix.shard }}.json
+            solo-report-${{ matrix.shard }}.json
+            cost-${{ matrix.shard }}.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: infection-baseline-${{ matrix.shard }}
+          path: infection-baseline.json
+          retention-days: 30
+      - name: Every mutant was run (none time-skipped)
+        run: |
+          # Infection does not run a mutant whose covering tests take longer than infection.json5 "timeout" and lists it nowhere
+          # (only skippedCount): such a mutant is neither killed nor a survivor the ledger can see, so the shard fails.
+          echo "timed out: $(node -p 'require("./counts.json").timeOut ?? 0'), errored (run errors, checked by the merge job): $(node -p 'require("./counts.json").error ?? 0')"
+          n="$(node -p 'require("./counts.json").skipped ?? 0')"
+          [ "$n" = 0 ] || { echo "::error::$n mutant(s) were time-skipped by Infection (never run): the no-time-skip patch (infection-patch.py) did not hold"; exit 1; }
+
+  # Files whose Windows-only branches (PHP_OS_FAMILY === 'Windows': CreateFileW/DACL private files, SO_EXCLUSIVEADDRUSE listener, .dll/.exe
+  # names, the libcrypto beside php.exe, TerminateProcess exit code) no Linux runner executes: they are mutated ON WINDOWS too, with only the
+  # tests that reach them as the oracle. The merge counts a Linux survivor of these files only when it also survived here (mutation-merge.mjs).
+  winshard:
+    if: ${{ needs.reuse.outputs.skip != 'true' }}
+    needs: reuse
+    name: windows shard ${{ matrix.n }} (${{ matrix.files }})
+    runs-on: windows-latest
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    env:
+      # the Linux job's OpenSSL 3.5 pin does not exist here: the Windows oracle uses the libcrypto PHP ships
+      PCA_REQUIRE_MLDSA: '0'
+      ATLAS_PCA_LIBCRYPTO: ''
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { n: 1, files: 'src/PrivateFile.php', filter: 'PrivateFileTest|FrostDkgTlsTest' }
+          - { n: 2, files: 'src/NativeDir.php', filter: 'NativeDirTest' }
+          - { n: 3, files: 'src/ExclusiveListener.php', filter: 'ExclusiveListenerTest|FrostDkgTlsTest' }
+          - { n: 4, files: 'src/OpensslEd448.php', filter: 'JoseEd448Pss256Test|CryptoSurvivorKill3OpensslEd448Test|RefOidcDifferentialTest|RefDpopDifferentialTest' }
+          - { n: 5, files: 'src/SandboxWasmHost.php', filter: 'SandboxWasmHostTest', host: true }
+          - { n: 6, files: 'src/StoreConformancePcaState.php', filter: 'StoreConformancePcaStateTest' }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.3'
+          extensions: sodium, json, mbstring, intl, gd, zip, ffi, openssl, gmp, sockets
+          ini-values: ffi.enable=true
+          coverage: pcov
+          tools: composer
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Flagship tooling + source layout
+        run: .github/scripts/mutation-layout.sh "$CRATE"
+      - name: wasmtime host (sandbox shard only)
+        if: ${{ matrix.host }}
+        run: |
+          out="$RUNNER_TEMP/host-out"
+          .github/scripts/build-wasmtime-host.sh "$out" "$MONO/packages/pca-sandbox/wasmtime-host" >/dev/null
+      - name: RSA DPoP oracle corpus (generated, never committed)
+        run: .github/scripts/dpop-rsa-corpus.sh "$MONO/sdks/php-pca/test-data/ref-dpop-rsa.json.gz"
+      - name: Oracle cases that carry private keys (generated, never committed)
+        run: .github/scripts/gen-secret-corpus.sh "$MONO/sdks/php-pca/test-data" oprf:oprf core-frost-swift:frost mpc-ot:mpc-ot attest-eat:attest-eat abe-go:abe frost-dkg:frost-dkg
+      - name: Mutate (the tests that reach the file only)
+        working-directory: ${{ env.MONO }}/sdks/php-pca
+        env:
+          FILES: ${{ matrix.files }}
+          FILTER: ${{ matrix.filter }}
+        run: |
+          for n in 1 2 3 4; do composer install --prefer-dist --no-interaction --no-progress -q && break; [ "$n" = 4 ] && exit 1; sleep $((n * 15)); done
+          composer config --no-interaction allow-plugins.infection/extension-installer true
+          for n in 1 2 3 4; do composer require --dev --no-interaction --no-progress -q -W "infection/infection:^0.29" && break; [ "$n" = 4 ] && exit 1; sleep $((n * 15)); done
+          # the same method-range patch as the Linux shards
+          P=vendor/infection/infection/src/TestFramework/Coverage/XmlReport/XmlCoverageParser.php
+          grep -qF '$methodsCoverage[$methodName] = new SourceMethodLineRange(' "$P" || { echo "::error::the Infection method-range patch no longer applies ($P)"; exit 1; }
+          sed -i 's/\$methodsCoverage\[\$methodName\] = new SourceMethodLineRange(/$methodsCoverage[] = new SourceMethodLineRange(/' "$P"
+          # a mutant run needs a green baseline: the filtered oracle must pass on the unmutated source as Infection's initial run executes it
+          # (PCOV coverage, random order); --debug names the last test prepared, so a process that dies mid-suite shows where
+          php -d pcov.enabled=1 -d pcov.directory=. vendor/phpunit/phpunit/phpunit --filter "$FILTER" --order-by=random --debug \
+            --coverage-xml "$RUNNER_TEMP/baseline-coverage/coverage-xml" --log-junit "$RUNNER_TEMP/baseline-coverage/junit.xml" \
+            || { echo "::error::the Windows oracle ($FILTER) fails on the unmutated source under coverage in random order (exit $?)"; exit 1; }
+          # Infection mutates against THAT green run's coverage and JUnit log: its own initial run of the same suite exited 1 after the
+          # last test on Windows with no summary (shards 1 and 3, every round), while this identical run passes
+          php vendor/bin/infection --threads=4 --no-progress --min-msi=0 --min-covered-msi=0 --filter="$FILES" \
+            --coverage="$RUNNER_TEMP/baseline-coverage" --skip-initial-tests --test-framework-options="--filter=$FILTER"
+      - name: Report
+        run: |
+          D="$MONO/sdks/php-pca"; S="$D/infection-out/summary.json"
+          python "$GITHUB_WORKSPACE/.github/scripts/infection-targeted.py" finish --src "$D/src" --files "${{ matrix.files }}" --summary "$S" --baseline infection-baseline.json --log "$D/infection-out/log.json"
+          python "$MONO/tools/pca-audit/native-mutation/php-survivors.py" "$S" "$D/src" survivors.json run-errors-win-${{ matrix.n }}.json
+          node -e '
+            const st = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).stats;
+            const pick = ["killedCount", "escapedCount", "errorCount", "syntaxErrorCount", "skippedCount", "ignoredCount", "timeOutCount", "notCoveredCount"];
+            const c = {}; for (const k of pick) if (st[k] !== undefined) c[k.replace(/Count$/, "")] = st[k];
+            require("fs").writeFileSync("counts.json", JSON.stringify(c));
+          ' "$S"
+          node .github/scripts/mutation-shard-report.mjs --crate="$CRATE" --shard=${{ matrix.n }} --of="$SHARDS" --tool=infection \
+            --counts=counts.json --survivors=survivors.json --scope="${{ matrix.files }}" --out=winshard-${{ matrix.n }}.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: winshard-${{ matrix.n }}
+          path: winshard-${{ matrix.n }}.json
+      - name: Every mutant was run (none time-skipped)
+        run: |
+          n="$(node -p 'require("./counts.json").skipped ?? 0')"
+          [ "$n" = 0 ] || { echo "::error::$n mutant(s) were time-skipped by Infection (never run)"; exit 1; }
 
   merge:
-    needs: shard
-    if: always()
+    needs: [reuse, shard, shard2, winshard]
+    if: ${{ needs.reuse.outputs.skip != 'true' && (always()) }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -180,16 +1413,53 @@ jobs:
           node-version: 22
       - name: Flagship checker + ledger
         run: .github/scripts/mutation-layout.sh "$CRATE"
+      # only the reports and baselines: the coverage artifacts are large and not read here
       - uses: actions/download-artifact@v4
         with:
+          pattern: shard-*
+          path: reports
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: winshard-*
+          path: reports
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: infection-baseline-*
           path: reports
       - name: Merge shards and check the ledger
         run: >
           node .github/scripts/mutation-merge.mjs --crate="$CRATE" --shards="$SHARDS" --reports=reports
           --checker="$MONO/tools/pca-audit" --src="$GITHUB_WORKSPACE"
+      # gate honesty: every ERRORED mutant must be in mutation-run-errors.json with a per-mutant reason (scripts/run-error-gate.mjs).
+      # The control proves the gate refuses what it must, in the same job, before its result is trusted.
+      - name: Run errors (Infection errored mutants) are each listed with a reason
+        if: ${{ !cancelled() }}
+        run: |
+          node .github/scripts/run-error-gate-check.mjs
+          node .github/scripts/run-error-gate.mjs --reports=reports --ledger="$MONO/sdks/php-pca/mutation-run-errors.json" --src="$GITHUB_WORKSPACE" --shards="$SHARDS"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: survivors-merged
           path: reports/survivors-merged.json
           if-no-files-found: ignore
+
+  reuse-record:
+    name: reuse record
+    needs: [reuse, coverage, coverage-merge, shard, shard2, winshard, merge]
+    # only a run whose jobs all passed (skipped by their own conditions is fine), that was not partial and not itself a reuse, leaves a record
+    if: ${{ !cancelled() && needs.reuse.outputs.skip != 'true' && needs.reuse.outputs.hash != '' && !(false) && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') && needs.merge.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - id: rec
+        env:
+          GATE_FULL: ${{ inputs.full || (startsWith(github.ref_name, 'ci/') && endsWith(github.ref_name, '-rc') || startsWith(github.ref_name, 'ci/gate-')) || contains(github.event.head_commit.message, '[force-full]') }}
+          HASH: ${{ needs.reuse.outputs.hash }}
+        run: node .github/scripts/ci-reuse.mjs record --workflow=mutation --hash="$HASH" --out="$RUNNER_TEMP/reuse-record"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.rec.outputs.artifact }}
+          path: ${{ runner.temp }}/reuse-record/
+          retention-days: 21

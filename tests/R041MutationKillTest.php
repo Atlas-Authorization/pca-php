@@ -230,17 +230,26 @@ final class R041MutationKillTest extends TestCase
             : (new \ReflectionMethod($c, 'builds'))->invoke(null, $f, 'ML-DSA-65');
     }
 
-    /** The first default candidate whose provider builds an ML-DSA-65 key (the test is skipped on a host without one). */
+    /**
+     * The first library whose provider builds an ML-DSA-65 key: the lane's own ATLAS_PCA_LIBCRYPTO entries first (the OpenSSL 3.5 the
+     * lane provides, e.g. on Windows, where no default path holds one), then the default candidates. The test is skipped on a host
+     * with none, and fails where CI promises one (PCA_REQUIRE_PQ=1).
+     */
     private function goodLib(): string
     {
+        $lane = getenv('ATLAS_PCA_LIBCRYPTO');
+        $mine = is_string($lane) ? array_values(array_filter(explode(PATH_SEPARATOR, $lane), static fn(string $x): bool => $x !== '')) : [];
         putenv('ATLAS_PCA_LIBCRYPTO');
-        foreach (Mldsa::candidates() as $p) {
+        foreach ([...$mine, ...Mldsa::candidates()] as $p) {
             try {
                 if (self::probe(\FFI::cdef(self::CDEF_FULL . self::CDEF_CTX, $p))) {
                     return $p;
                 }
             } catch (\Throwable) {
             }
+        }
+        if (getenv('PCA_REQUIRE_PQ') === '1') {
+            $this->fail('PCA_REQUIRE_PQ=1 but no ML-DSA capable libcrypto among the candidates');
         }
         $this->markTestSkipped('no ML-DSA capable libcrypto among the candidates');
     }
@@ -335,11 +344,14 @@ final class R041MutationKillTest extends TestCase
             self::nullProviders($fa); // this thread, the copy's image only
             $this->assertFalse(self::probe($fa), 'precondition: the copy has no ML-DSA here');
             $this->assertTrue(self::probe(\FFI::cdef(self::CDEF_FULL, $good)), 'precondition: the original is a distinct image');
-            putenv('ATLAS_PCA_LIBCRYPTO=' . $copy);
+            // the copy first, then the good library as the explicit next candidate (a host whose only OpenSSL 3.5 is the lane's, as on
+            // Windows, has no default path to fall back on)
+            putenv('ATLAS_PCA_LIBCRYPTO=' . $copy . PATH_SEPARATOR . $good);
             $this->assertSame($copy, Mldsa::candidates()[0]);
+            $this->assertSame($good, Mldsa::candidates()[1], 'the good library is the second candidate');
             [$pk, $msg, $sig] = self::vec();
-            $this->assertTrue(Mldsa::available());
-            $this->assertTrue(Mldsa::verify($pk, $msg, $sig));
+            $this->assertTrue(Mldsa::available(), 'discovery passes the copy without ML-DSA and lands on the good library');
+            $this->assertTrue(Mldsa::verify($pk, $msg, $sig), 'the discovered library verifies');
         } finally {
             putenv('ATLAS_PCA_LIBCRYPTO');
             @unlink($copy);
@@ -350,10 +362,14 @@ final class R041MutationKillTest extends TestCase
     #[RunInSeparateProcess]
     public function testDiscoveryRunsOncePerProcess(): void
     {
-        $this->goodLib();
-        $this->assertTrue(Mldsa::available());
-        self::setStatic('ffi', null); // keep `tried`
-        self::setStatic('probed', []);
-        $this->assertFalse(Mldsa::available(), 'a tried discovery is not repeated');
+        putenv('ATLAS_PCA_LIBCRYPTO=' . $this->goodLib()); // goodLib clears the override; discovery needs the library it found
+        try {
+            $this->assertTrue(Mldsa::available(), 'the first discovery finds the library');
+            self::setStatic('ffi', null); // keep `tried`
+            self::setStatic('probed', []);
+            $this->assertFalse(Mldsa::available(), 'a tried discovery is not repeated');
+        } finally {
+            putenv('ATLAS_PCA_LIBCRYPTO');
+        }
     }
 }
